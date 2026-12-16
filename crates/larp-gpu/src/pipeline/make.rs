@@ -2090,7 +2090,6 @@ pub fn prepare_recorded_pipelines() -> Result<(), String> {
     // still needed at the next launch. No title/save operation is involved.
     let flushed = super::blobs::finish_offline();
     let report = report?;
-    flushed?;
     if report.listed == 0 || report.queued == 0 {
         return Err("no recorded pipeline descriptions were available; keep the existing cache/history".into());
     }
@@ -2110,6 +2109,7 @@ pub fn prepare_recorded_pipelines() -> Result<(), String> {
         "NEXUS recorded pipeline preparation result");
     println!("Recorded pipelines: {} listed, {} ready or cached, {} failed, {} unresolved, {} missing shader records",
         report.listed, ready, failed, unresolved, report.missing);
+    flushed?;
     if ready == 0 || failed != 0 || unresolved != 0 || report.missing != 0 {
         return Err("recorded pipeline preparation is incomplete; inspect the log before playing".into());
     }
