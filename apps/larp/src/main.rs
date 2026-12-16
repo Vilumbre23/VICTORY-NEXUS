@@ -193,6 +193,10 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Precompile exact pipeline descriptions from prior runs without starting the title.
+    PrepareRecordedPipelines {
+        path: PathBuf,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -341,6 +345,10 @@ fn main() -> Result<()> {
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
             translate::prepare_shaders(paths, mode, jobs)
+        }
+        Command::PrepareRecordedPipelines { path } => {
+            larp_loader::report_unhandled_crashes();
+            translate::prepare_recorded_pipelines(path)
         }
         Command::Run {
             exe,
