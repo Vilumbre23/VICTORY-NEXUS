@@ -931,7 +931,7 @@ fn worker_threads(
 
 mod discovery;
 mod prepare;
-pub use prepare::{PrepareMode, prepare_shaders};
+pub use prepare::{PrepareMode, prepare_recorded_pipelines, prepare_shaders};
 
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
 #[derive(Default)]
