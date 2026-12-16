@@ -3206,6 +3206,32 @@ fn worker_plan(
     }
 }
 
+/// NEXUS loading profile: treat an explicit worker count as a ceiling,
+/// not as permission to ignore physical/commit headroom. Keep the fitted
+/// workers alive across loading phases; Work::for_worker still parks the
+/// surplus during gameplay. Speculative recovery slots retire as before.
+fn nexus_worker_plan(
+    logical: usize,
+    ram_gib: Option<u64>,
+    asked: Option<usize>,
+    amd: bool,
+    headroom: Option<u64>,
+    recover: bool,
+) -> WorkerPlan {
+    let ceiling = asked.unwrap_or_else(|| hold_workers_for(logical, ram_gib))
+        .clamp(1, logical.clamp(1, 24))
+        .min(if amd { 8 } else { 24 });
+    let initial = match headroom {
+        Some(bytes) => fit_to_free_ram((ceiling, ceiling), Some(bytes)).1,
+        None => ceiling.min(memory_cap(ram_gib)),
+    };
+    WorkerPlan {
+        steady: initial,
+        initial,
+        spawn: if recover && headroom.is_some() { ceiling } else { initial },
+    }
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
@@ -3223,15 +3249,23 @@ fn worker_count() -> WorkerPlan {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let avail_phys = memory_status().map(|m| m.ull_avail_phys);
+    let memory = memory_status();
+    let avail_phys = memory.as_ref().map(|m| m.ull_avail_phys);
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
+    let nexus = std::env::var_os("LARP_PRELOAD_NEXUS").is_some_and(|v| v == "1");
     let recover = startup_active()
-        && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
+        && (nexus || std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1"))
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let amd = larp_shader::emit::host_is_amd();
+    let plan = if nexus {
+        let headroom = memory.as_ref().map(|m| m.ull_avail_phys.min(m.ull_avail_page_file));
+        nexus_worker_plan(logical, ram_gib, asked, amd, headroom, recover)
+    } else {
+        worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover)
+    };
     tracing::info!(
-        workers = plan.steady, while_held = plan.initial, logical,
+        workers = plan.steady, while_held = plan.initial, spawn = plan.spawn, nexus, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
@@ -4536,6 +4570,25 @@ mod tests {
         }
         let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
+    }
+
+    #[test]
+    fn nexus_loading_workers_are_fitted_and_survive_menu_exit() {
+        let plan = nexus_worker_plan(28, Some(24), Some(12), false, Some(12 * GIB), true);
+        assert_eq!(plan, WorkerPlan { steady: 8, initial: 8, spawn: 12 });
+        let mut queue = Queue::new();
+        queue.finish_spawning(plan.initial, plan.spawn);
+        queue.end_phase(false);
+        for i in 0..plan.spawn {
+            assert_eq!(queue.retire_worker(i, &plan, false), i >= plan.initial);
+        }
+        // Idle loading workers are parked, not allowed to compete with draws.
+        assert!(matches!(Work::for_worker(7, 3, 3, false), Work::Parked));
+        assert!(matches!(Work::for_worker(7, 3, 3, true), Work::Any));
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(12), false, Some(3 * GIB), true).initial, 2);
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(12), false, None, true).spawn, 6);
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(24), true, Some(24 * GIB), true).spawn, 8);
+        assert_eq!(nexus_worker_plan(4, Some(24), Some(24), false, Some(24 * GIB), true).spawn, 4);
     }
 
     #[test]
