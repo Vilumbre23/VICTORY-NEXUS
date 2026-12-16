@@ -1364,7 +1364,7 @@ pub(crate) fn startup_active() -> bool {
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
-pub use make::with_render_phase_preloads;
+pub use make::{prepare_recorded_pipelines, with_render_phase_preloads};
 
 #[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {
