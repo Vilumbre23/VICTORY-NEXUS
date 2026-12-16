@@ -470,7 +470,7 @@ impl Pending {
     }
 
     fn should_preload_keep(&self) -> bool {
-        if self.computes() {
+        if OFFLINE_REPLAY.load(Ordering::Relaxed) || self.computes() {
             return false;
         }
         let tier = self.preload_tier();
@@ -1899,10 +1899,24 @@ fn select_lazy(
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
+#[derive(Default)]
+struct ListedReport {
+    listed: usize,
+    queued: u64,
+    missing: u64,
+}
+
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
+    if let Err(e) = spawn_listed(lazy, replay_drawn, plan) {
+        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
+    }
+    progress();
+}
+
+fn spawn_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> std::io::Result<std::thread::JoinHandle<ListedReport>> {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+    std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let _listing = listing;
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -1914,7 +1928,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
         if lazy && !replay_drawn && !predict {
             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
-            return;
+            return ListedReport::default();
         }
         let mut list = super::created::list();
         let with_variant = prior_quads();
@@ -2032,11 +2046,74 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
+        ListedReport { listed: count, queued, missing: without_shader }
+    })
+}
+
+// This command owns the process, never maps or executes the game, and
+// reuses the exact saved PSO descriptions rather than shader/stub pairs.
+// Do not hold thousands of graphics PSOs resident in a process that exits.
+static OFFLINE_REPLAY: AtomicBool = AtomicBool::new(false);
+
+pub fn prepare_recorded_pipelines() -> Result<(), String> {
+    if lazy_pipelines() {
+        return Err("recorded pipeline preparation requires LARP_LAZY_PIPELINES=0".into());
     }
-    progress();
+    if OFFLINE_REPLAY.swap(true, Ordering::AcqRel) {
+        return Err("recorded pipeline preparation already started".into());
+    }
+    let reader = match spawn_listed(false, false, Predictions::default()) {
+        Ok(reader) => reader,
+        Err(e) => {
+            set_worker_phase(&HOLD, false);
+            return Err(format!("could not start recorded pipeline reader: {e}"));
+        }
+    };
+    let mut last = Instant::now();
+    let mut stall = StallWatch::default();
+    while phases_pending(&LISTING, &WAITING) {
+        let pending = waiting();
+        let finished = FINISHED.load(Ordering::Relaxed);
+        let now = Instant::now();
+        stall.check(pending, finished, now, || report_stall(pending, finished));
+        if last.elapsed() >= Duration::from_secs(2) {
+            tracing::info!(finished, pending, listing = LISTING.load(Ordering::Relaxed),
+                "NEXUS recorded pipeline preparation");
+            println!("PROGRESS {finished}/{}", finished.saturating_add(pending));
+            last = now;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let report = reader.join().map_err(|_| "recorded pipeline reader panicked".to_owned());
+    set_worker_phase(&HOLD, false);
+    // Flush even if a record was missing or refused; the useful work is
+    // still needed at the next launch. No title/save operation is involved.
+    let flushed = super::blobs::finish_offline();
+    let report = report?;
+    flushed?;
+    if report.listed == 0 || report.queued == 0 {
+        return Err("no recorded pipeline descriptions were available; keep the existing cache/history".into());
+    }
+    let (mut ready, mut failed, mut unresolved) = (0usize, 0usize, 0usize);
+    if let Some(map) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for p in map.values() {
+            match p.made.get() {
+                Some(Some(_)) => ready += 1,
+                Some(None) => failed += 1,
+                None if p.warmed.load(Ordering::Relaxed) => ready += 1,
+                None => unresolved += 1,
+            }
+        }
+    }
+    tracing::info!(listed = report.listed, queued = report.queued,
+        missing = report.missing, ready, failed, unresolved,
+        "NEXUS recorded pipeline preparation result");
+    println!("Recorded pipelines: {} listed, {} ready or cached, {} failed, {} unresolved, {} missing shader records",
+        report.listed, ready, failed, unresolved, report.missing);
+    if ready == 0 || failed != 0 || unresolved != 0 || report.missing != 0 {
+        return Err("recorded pipeline preparation is incomplete; inspect the log before playing".into());
+    }
+    Ok(())
 }
 
 /// The once-only reader can still be resolving its first job when the
@@ -3631,7 +3708,7 @@ fn workers() -> bool {
         let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
             (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
         });
-        let prebind_on_worker = prebind::enabled();
+        let prebind_on_worker = !OFFLINE_REPLAY.load(Ordering::Relaxed) && prebind::enabled();
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
