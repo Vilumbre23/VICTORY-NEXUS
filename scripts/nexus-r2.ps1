@@ -139,6 +139,29 @@ if ($Action -eq 'Prepare') {
         $env:LARP_MODS_DIR = $mods
         $env:LARP_NO_MODS = '0'
     }
+    # Keep the latest story state before every actual gameplay test.
+    $saveRoot = "$root\data\7952987A"
+    $backup = "G:\VICTORY-BACKUPS\NEXUS-R2-PRE-PLAY-$stamp"
+    if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
+    function SaveManifest([string]$base) {
+        $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
+        if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+            throw 'Unexpected link in story data; refusing backup.'
+        }
+        $items | Where-Object { !$_.PSIsContainer } | ForEach-Object {
+            $rel = $_.FullName.Substring($base.Length + 1)
+            "$( (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash ) $rel"
+        } | Sort-Object
+    }
+    $before = @(SaveManifest $saveRoot)
+    if (!$before.Count) { throw 'Story data is empty.' }
+    New-Item -ItemType Directory -Path $backup | Out-Null
+    & robocopy $saveRoot "$backup\7952987A" /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
+    if ($LASTEXITCODE -ge 8) { throw 'Story backup failed.' }
+    $after = @(SaveManifest "$backup\7952987A")
+    if ($before.Count -ne $after.Count -or (Compare-Object $before $after)) { throw 'Story backup verification failed.' }
+    $before | Set-Content -LiteralPath "$backup\SHA256-SAVES.txt" -Encoding UTF8
+    Write-Host "Verified story backup: $backup"
     Set-Location $runtime
     $env:LARP_LOG_FILE = "$root\logs\play-R2-$stamp.log"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
