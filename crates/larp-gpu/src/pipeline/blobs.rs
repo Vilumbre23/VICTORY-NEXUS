@@ -1255,6 +1255,29 @@ fn request_save() {
     send(Job::Created);
 }
 
+/// Offline preparation must not report success while writes are still queued.
+pub(super) fn finish_offline() -> Result<(), String> {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drop(done.wait_timeout_while(held, Duration::from_secs(120), |_| {
+        COUNTS.queue.load(Acquire) > 0
+    }).unwrap_or_else(|e| e.into_inner()));
+    save_created();
+    if let Some(Err(e)) = super::manifest::flush() {
+        return Err(format!("offline pipeline manifest could not be saved: {e}"));
+    }
+    report_cache_reuse("offline recorded");
+    let remaining = COUNTS.queue.load(Acquire);
+    let writes = COUNTS.write_failed.load(Relaxed);
+    let no_blob = COUNTS.blob_failed.load(Relaxed);
+    let no_room = COUNTS.no_room.load(Relaxed);
+    let shaders = crate::shader_cache::store_failures();
+    if remaining != 0 || writes != 0 || no_blob != 0 || no_room != 0 || shaders != 0 {
+        return Err(format!("offline cache incomplete: {remaining} pending writes, {writes} write errors, {no_blob} unavailable blobs, {no_room} no-room drops, {shaders} shader store errors"));
+    }
+    Ok(())
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
