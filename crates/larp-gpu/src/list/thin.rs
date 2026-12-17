@@ -1822,12 +1822,34 @@ fn promote_pending(
     if ready.queue.is_empty() {
         return (None, 0);
     }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
+    if pending.len() >= 4 && ready.queue.len() >= 16 {
+        // A heavy submission used to scan the whole ready queue for every
+        // recording while holding its global lock. Match by allocation
+        // identity in one pass, retaining unrelated work in FIFO order.
+        let mut ranks = std::collections::HashMap::with_capacity(pending.len());
+        for (i, rec) in pending.iter().enumerate() {
+            if !rec.done() {
+                ranks.entry(Arc::as_ptr(rec)).or_insert(i);
+            }
+        }
+        let mut matched = vec![None; pending.len()];
+        ready.queue.retain(|rec| {
+            if let Some(i) = ranks.remove(&Arc::as_ptr(rec)) {
+                matched[i] = Some(rec.clone());
+                false
+            } else {
+                true
+            }
+        });
+        promoted.extend(matched.into_iter().flatten());
+    } else {
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                promoted.push(r);
+            }
         }
     }
     let mut ordered = promoted.into_iter();
@@ -3419,6 +3441,28 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn nexus_bulk_promotion_preserves_rank_and_background_fifo() {
+        let background: Vec<_> = (0..20).map(|_| job(false)).collect();
+        let urgent: Vec<_> = (0..4).map(|_| job(true)).collect();
+        for (i, rec) in urgent.iter().enumerate() {
+            rec.handed_words.store((i as u64 + 1) * 100, Release);
+        }
+        let mut items = VecDeque::from(background.clone());
+        for (i, rec) in urgent.iter().enumerate() {
+            items.insert(i * 3, rec.clone());
+        }
+        let queue = Mutex::new(ReadyQueue { queue: items, idle: 2 });
+        let mut pending = urgent.clone();
+        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        assert!(Arc::ptr_eq(&first.unwrap(), &urgent[3]));
+        assert_eq!(wake, 2);
+        let ready = held(&queue);
+        let expected = urgent[..3].iter().rev().chain(background.iter());
+        assert_eq!(ready.queue.len(), 23);
+        assert!(ready.queue.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 
     #[test]
