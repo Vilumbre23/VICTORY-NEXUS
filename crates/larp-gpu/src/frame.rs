@@ -128,9 +128,12 @@ impl FrameClock {
     // Repeated display commits often repeat the same interval. Restarting
     // the clock on each of them discards the current phase and can insert
     // an extra wait even though the cap has not changed.
-    fn configure_interval(&mut self, interval: Duration) {
+    fn configure_interval(&mut self, interval: Duration) -> bool {
         if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
             self.restart(interval);
+            true
+        } else {
+            false
         }
     }
 
@@ -162,19 +165,15 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = {
+    let (interval, changed) = {
         let mut clock = clock();
         let interval = clock.effective_interval_us(length, current());
-        clock.configure_interval(interval);
-        interval
+        (interval, clock.configure_interval(interval))
     };
-    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
+    if changed {
+        tracing::info!(?interval, asked_us = length, "frame interval: changed by the title");
+    }
     S_OK
-}
-
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().timer.as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 // The title can request 16,667 us even with a higher frame_rate override.
@@ -225,7 +224,7 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration, u64) {
     let mut clock = clock();
     let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -234,12 +233,15 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let previous = last(kind).load(Ordering::Relaxed);
+    let tick = c.first.saturating_add(u64::try_from(elapsed / interval + 1).unwrap_or(u64::MAX))
+        .max(previous.saturating_add(1));
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        Duration::from_nanos(u64::try_from(at.saturating_sub(elapsed)).unwrap_or(u64::MAX)),
+        c.interval,
+        previous,
     )
 }
 
@@ -268,10 +270,12 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (tick, wait) = next_tick(kind);
+    // Use one clock snapshot for the tick, interval and last observed
+    // event. A concurrent FPS setting must not classify this old tick
+    // using a different interval.
+    let (tick, wait, interval, previous) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < clock_interval();
+    let poll = limit < interval;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -282,7 +286,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let (tick, wait) = catch_up_tick(tick, wait, limit, last(kind).load(Ordering::Relaxed), poll);
+    let (tick, wait) = catch_up_tick(tick, wait, limit, previous, poll);
     #[cfg(feature = "replay")]
     let wait = diagnostic_wait(unpaced(), !poll, wait);
     let wait_started = Instant::now();
@@ -406,11 +410,11 @@ mod tests {
         let mut clock = FrameClock::default();
         let start = Instant::now() - Duration::from_millis(100);
         clock.timer = Some(Clock { start, interval: SIXTIETH, first: 7 });
-        clock.configure_interval(SIXTIETH);
+        assert!(!clock.configure_interval(SIXTIETH));
         let unchanged = clock.timer.as_ref().unwrap();
         assert_eq!(unchanged.start, start);
         assert_eq!(unchanged.first, 7);
-        clock.configure_interval(Duration::from_millis(25));
+        assert!(clock.configure_interval(Duration::from_millis(25)));
         let changed = clock.timer.as_ref().unwrap();
         assert!(changed.start > start);
         assert_eq!(changed.interval, Duration::from_millis(25));
