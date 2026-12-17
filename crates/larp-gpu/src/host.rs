@@ -4916,6 +4916,8 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    /// Last source copied into each alias view in this recording.
+    alias_sources: FastMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -5050,6 +5052,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            alias_sources,
             writes,
             backs,
             wrote,
@@ -5078,6 +5081,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        alias_sources.reuse();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -14505,6 +14509,14 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// An alias view must be populated on its first use and whenever the
+    /// source changes, including A -> B -> A in the same recording.
+    pub(crate) fn alias_source_changed(&self, placed: usize, source: usize) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(placed);
+        deferred.alias_sources.insert(placed, source) != Some(source)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
