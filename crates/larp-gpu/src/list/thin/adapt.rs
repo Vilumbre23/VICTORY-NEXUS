@@ -178,8 +178,13 @@ impl Adapt {
     /// A frame presented at `now`, with `drawn` draws counted so far. A
     /// verdict when a trial ends.
     pub(super) fn frame(&mut self, now: Instant, drawn: u64) -> Option<Verdict> {
+        // Callers can sample Instant before acquiring ADAPT. A delayed
+        // callback must not rewind the clock or corrupt the next interval.
+        if self.last.is_some_and(|last| now <= last) {
+            return None;
+        }
         let began = self.last;
-        let ms = began.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
+        let ms = began.map(|l| now.duration_since(l).as_secs_f64() * 1000.0);
         let draws = self.drawn.map(|d| drawn.saturating_sub(d) as f64);
         let step = match (ms, self.last_ms) {
             (Some(a), Some(b)) => Some((a - b).abs()),
@@ -341,6 +346,22 @@ mod tests {
         assert_eq!(world.len(), 1, "{world:?}");
         assert!(world[0].defer && world[0].pairs == PAIRS, "{world:?}");
         assert!(a.defer());
+    }
+
+    #[test]
+    fn nexus_adapt_ignores_out_of_order_and_duplicate_present_samples() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        a.frame(start, 0);
+        a.frame(start + Duration::from_millis(250), 6000);
+        a.frame(start + Duration::from_millis(100), 6000);
+        a.frame(start + Duration::from_millis(250), 6000);
+        a.frame(start + Duration::from_millis(275), 12000);
+        let Phase::Trying { window, .. } = &a.phase else { panic!("trial expected") };
+        assert_eq!(window.frames, 1);
+        assert_eq!(window.ms, 25.0);
+        assert_eq!(window.draws, 6000.0);
+        assert_eq!(window.steps_n, 0);
     }
 
     #[test]
