@@ -421,6 +421,21 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
+/// Compile the selected sharpening PSO when the real upscaler context
+/// supplies its HDR flags. No texture, command list or title resource
+/// is touched here; the first dispatch still validates its actual output.
+pub(crate) fn prewarm_context(hdr: bool) {
+    if strength() <= 0.0 || GIVEN_UP.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mode = mode();
+    let started = std::time::Instant::now();
+    let ready = pass(&host.device).and_then(|pass| pass.pipeline(&host.device, mode, hdr)).is_some();
+    tracing::info!(ready, hdr, mode = mode.label(), ms = started.elapsed().as_secs_f64() * 1000.0,
+        "NEXUS DLSS sharpening context preparation");
+}
+
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
