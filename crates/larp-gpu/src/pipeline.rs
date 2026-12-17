@@ -1007,7 +1007,9 @@ pub(crate) fn indirect_host_pipeline<'a>(this: This) -> Option<&'a host::HostPip
         let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() < 64 && seen.insert(p.key().to_owned()) {
             drop(seen);
-            tracing::warn!(key = %p.key(), reason = ?make::missing(p), "NEXUS indirect pipeline unavailable");
+            tracing::warn!(key = %p.key(), reason = make::indirect_missing_reason(p), "NEXUS indirect pipeline unavailable");
+            #[cfg(feature = "diagnostics")]
+            tracing::debug!(key = %p.key(), detail = ?make::missing(p), "NEXUS indirect pipeline diagnostic");
         }
     }
     made

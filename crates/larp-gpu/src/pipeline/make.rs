@@ -1050,6 +1050,15 @@ fn reserve_indirect_grace(last: &AtomicU64, frame: u64) -> bool {
     last.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |old| (old < token).then_some(token)).is_ok()
 }
 
+/// Available in every build, including the ordinary Windows Release.
+pub(super) fn indirect_missing_reason(p: &Pending) -> &'static str {
+    match p.made.get() {
+        None => "pending",
+        Some(None) => "shader or host pipeline refused",
+        Some(Some(_)) => "became ready",
+    }
+}
+
 pub(super) fn ready_indirect(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = ready(p) {
         return Some(made);
