@@ -480,6 +480,16 @@ pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
     src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
 }
 
+// Validate the resolved host buffer, not only the title's alias range.
+fn checked_gpu_span(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    at.checked_add(bytes)?;
+    Some(at)
+}
+
 /// Shared by ordinary indirect execution and the scratch passes.
 fn record_bytes(
     (kind, stride, records): (u32, u32, u32),
@@ -934,8 +944,22 @@ fn record_clamp_at(
         return false;
     };
     // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let (src_base, src_width, dst_base, dst_width) = unsafe {
+        (src.GetGPUVirtualAddress(), src.GetDesc().Width, dst.GetGPUVirtualAddress(), dst.GetDesc().Width)
+    };
+    let dst_bytes = if how & IN_PARTS != 0 {
+        if records != 1 { return false; }
+        SPLIT_BYTES
+    } else if how & RECT_EXPAND_INDEXED != 0 {
+        u64::from(records) * 16
+    } else {
+        bytes
+    };
+    if checked_gpu_span(src_base, src_width, src_offset, bytes).is_none() {
+        return false;
+    }
+    let Some(dst_gpu) = checked_gpu_span(dst_base, dst_width, dst_at, dst_bytes) else { return false; };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || budget == 0 || !budget.is_multiple_of(4) {
         return false;
     }
     let (src_gpu, args_offset) = match src_offset
@@ -953,8 +977,8 @@ fn record_clamp_at(
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
+            let (base, width) = unsafe { (buf.GetGPUVirtualAddress(), buf.GetDesc().Width) };
+            if !base.is_multiple_of(4) || checked_gpu_span(base, width, off, 4).is_none() {
                 return false;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -1097,6 +1121,15 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_indirect_host_span_rejects_overflow_and_out_of_bounds() {
+        assert_eq!(checked_gpu_span(0x1000, 128, 116, 12), Some(0x1074));
+        assert!(checked_gpu_span(0x1000, 128, 120, 12).is_none());
+        assert!(checked_gpu_span(0, 128, 0, 12).is_none());
+        assert!(checked_gpu_span(u64::MAX - 3, 128, 4, 12).is_none());
+        assert!(checked_gpu_span(0x1000, u64::MAX, u64::MAX - 3, 12).is_none());
+    }
 
     #[test]
     fn both_final_gathers_split_through_native_5k2k() {
