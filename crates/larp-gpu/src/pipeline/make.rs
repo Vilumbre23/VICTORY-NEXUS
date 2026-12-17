@@ -1275,11 +1275,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let startup = recovering_preloads();
-    let made_here_flag = allow_inline_compile(startup) && claim(p);
+    // A live-world cull is essential, but a driver call on the title
+    // thread cannot be interrupted by the required-PSO watchdog.
+    let made_here_flag = (startup || !p.culls()) && allow_inline_compile(startup) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
+        if p.culls() { bump(p); }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
