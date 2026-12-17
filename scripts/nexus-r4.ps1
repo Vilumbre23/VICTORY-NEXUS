@@ -1,0 +1,266 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+Build and prepare exact recorded D3D12 pipelines before launching the title.
+No cache deletion, no game installation changes, and no automatic gameplay.
+Use -Action Play only after a successful -Action Prepare for this build.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Prepare','Play')]
+    [string]$Action = 'Prepare',
+    [string]$GameExe = 'D:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe',
+    [switch]$WithVice,
+    [switch]$TraceHitches,
+    [switch]$GateRetry,
+    [switch]$ReflexOff,
+    [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+$root = Split-Path $repo -Parent
+# Serialize Prepare and Play, even if two consoles pass the process check
+# before either has started its native process. Keep the lock file itself.
+$lockPath = Join-Path $root 'nexus-r3-operation.lock'
+try {
+    $operationLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch {
+    throw "Another NEXUS operation is active, or its lock is unavailable: $lockPath"
+}
+try {
+if (Get-Process -Name 'vodka*','larp*','game_scarlett_master','cargo','rustc' -ErrorAction SilentlyContinue) {
+    throw 'Close all game and build processes first.'
+}
+$revision = (& git -C $repo rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Cannot identify checkout.' }
+$gitState = & git -C $repo status --porcelain
+if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
+if ($gitState) { throw 'Checkout has local changes.' }
+$runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12))
+$exe = Join-Path $runtime 'vodka.exe'
+$profileName = if ($WithVice) { 'vice' } else { 'clean' }
+if ($ReflexOff) { $profileName += '-reflex-off' }
+$ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
+$game = Split-Path $GameExe -Parent
+foreach ($p in @($GameExe, "$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
+    if (!(Test-Path -LiteralPath $p)) { throw "Missing $p. Do not delete the old cache or saves." }
+}
+foreach ($p in @("$root\logs","$root\temp")) {
+    New-Item -ItemType Directory -Path $p -Force | Out-Null
+}
+Get-ChildItem Env: | Where-Object Name -like 'LARP_*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+$env:TEMP = "$root\temp"
+$env:TMP = "$root\temp"
+$env:CARGO_TARGET_DIR = "$root\build"
+$env:CARGO_BUILD_JOBS = '6'
+$env:LARP_DATA_DIR = "$root\data"
+$env:LARP_CACHE_DIR = "$root\cache"
+$env:LARP_GAME_DIR = $game
+$env:LARP_SHADER_REPLACE = "$runtime\shader-replace"
+$env:LARP_DLSS_PATH = "$runtime\dlss"
+$env:LARP_FSR_PATH = "$runtime\fsr"
+$env:LARP_LAZY_PIPELINES = '0'
+$env:LARP_PRELOAD_NEXUS = '1'
+$env:LARP_PIPELINE_WORKERS = '12'
+$env:LARP_IN_WORLD_PIPELINE_WORKERS = '3'
+# Keep history and shadow casters, not every speculative no-depth PSO.
+$env:LARP_PRELOAD_NO_DEPTH = 'auto'
+$env:LARP_NEXUS_DRAWN_FREE_MB = '4096'
+$env:LARP_NEXUS_UNSEEN_FREE_MB = '6144'
+$env:LARP_NEXUS_RECHECK_PRELOAD = '1'
+$env:LARP_REFLEX = if ($ReflexOff) { 'off' } else { 'on' }
+$env:LARP_RESOLUTION = '1920x1080'
+$env:LARP_UPSCALER = 'dlss'
+$env:LARP_UPSCALER_SCALE = '0.6666666666666666'
+$env:LARP_FRAME_GENERATION = '0'
+$env:LARP_SUSPEND_GRACE_SECONDS = '8'
+$env:LARP_SAVE_GRACE_SECONDS = '8'
+$env:LARP_NEXUS_PREWARM_INDIRECT = '1'
+$env:LARP_NEXUS_PREWARM_SHARPEN = '1'
+if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
+$env:LARP_FRAME_GENERATOR = 'fsr'
+$env:LARP_FRAME_RATE = '60'
+$env:LARP_NO_MODS = '1'
+# PrepareRecordedPipelines never calls mods::load_mods. Set the same
+# environment identity as Play, without executing any native plugins.
+    if ($WithVice) {
+        $mods = "$root\mods\vice"
+        foreach ($name in @('ViceHook.dll','Kerosene.asi','Kerosene')) {
+            if (!(Test-Path -LiteralPath "$mods\$name")) { throw "VICE missing: $name" }
+        }
+        if (Test-Path -LiteralPath "$runtime\xinput1_4.dll") { throw 'Duplicate proxy loader beside core; remove conflict before testing VICE.' }
+        if (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi') { throw 'Unexpected other native mods beside core.' }
+        $env:LARP_MODS_DIR = $mods
+        $env:LARP_NO_MODS = '0'
+    }
+
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+function Invoke-Native([string]$Program, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
+    & $Program @Arguments
+    if ($null -eq $global:LASTEXITCODE -or $global:LASTEXITCODE -ne 0) {
+        throw "$Program failed: $global:LASTEXITCODE"
+    }
+}
+function Fingerprint {
+    $history = [ordered]@{}
+    foreach ($n in @('created-pipelines.bin','created-shaders.bin','drawn-pipelines.txt','quad-pipelines.txt')) {
+        $p = Join-Path "$root\cache\pipelines" $n
+        $history[$n] = if (Test-Path -LiteralPath $p -PathType Leaf) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } else { 'absent' }
+    }
+    [ordered]@{
+        revision = $revision
+        exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        history = $history
+        profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
+        mods = @(if ($WithVice) {
+            Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+        })
+        adapter = @(Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { "$($_.PNPDeviceID)|$($_.DriverVersion)" })
+        game = (Get-FileHash -LiteralPath $GameExe -Algorithm SHA256).Hash
+        replacement = @(Get-ChildItem -LiteralPath "$runtime\shader-replace" -File -Recurse | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)" })
+        # Title::settings_file replaces the storage directory name, not a child of it.
+        title_settings = $(if (Test-Path -LiteralPath "$root\data\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$root\data\7952987A\settings.ini").Hash } else { 'absent' })
+    } | ConvertTo-Json -Depth 4 -Compress
+}
+if ($Action -eq 'Prepare') {
+    if (!(Test-Path -LiteralPath $exe)) {
+        if (Test-Path -LiteralPath $runtime) { throw "Incomplete runtime already exists: $runtime" }
+        Push-Location $repo
+        try {
+            $previous = $env:RUSTFLAGS
+            $oldLto = $env:CARGO_PROFILE_RELEASE_LTO
+            $oldUnits = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+            try {
+                $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+                $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+                $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_')
+                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
+            } finally {
+                $env:RUSTFLAGS = $previous
+                $env:CARGO_PROFILE_RELEASE_LTO = $oldLto
+                $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $oldUnits
+            }
+            & "$repo\scripts\build-release.ps1" -TargetDir "$root\build" -SkipInstaller
+            $package = "$repo\dist\vodka-win64"
+            $stage = "$runtime.stage-$stamp"
+            New-Item -ItemType Directory -Path $stage | Out-Null
+            & robocopy $package $stage /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
+            if ($LASTEXITCODE -ge 8) { throw 'Package copy failed.' }
+            foreach ($name in @('vodka.exe','vodka-launcher.exe')) {
+                if ((Get-FileHash "$stage\$name").Hash -ne (Get-FileHash "$package\$name").Hash) { throw "Package hash mismatch: $name" }
+            }
+            # Reuse only publisher runtime files, never a previous core/mod.
+            foreach ($name in @('D3D12','dlss','fsr','SDL3.dll')) {
+                $old = "$root\runtime\$name"
+                if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath $old -Destination $stage -Recurse }
+            }
+            & "$stage\scripts\get-runtimes.ps1" -Destination $stage -Components D3D12,DLSS,FSR,SDL3
+            New-Item -ItemType File -Path "$stage\vodka-portable.txt" -Force | Out-Null
+            Move-Item -LiteralPath $stage -Destination $runtime
+        } finally { Pop-Location }
+    }
+    if (Test-Path -LiteralPath $ready) {
+        if ((Get-Content -LiteralPath $ready -Raw).Trim() -eq (Fingerprint)) {
+            Write-Host 'Recorded preparation already verified for this build, history and driver. No repeat needed.' -ForegroundColor Green
+            return
+        }
+        Remove-Item -LiteralPath $ready
+    }
+    if ($WithVice -and ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
+        (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi'))) {
+        throw 'Unexpected native loader beside the newly built runtime.'
+    }
+    Set-Location $runtime
+    $env:LARP_LOG_FILE = "$root\logs\recorded-R4-$stamp.log"
+    Write-Host "Preparing actual recorded pipelines; game remains closed."
+    Invoke-Native $exe @('prepare-recorded-pipelines',$game)
+    # Publish the verified marker only after the full file has been written.
+    $readyTemp = "$ready.$stamp.tmp"
+    Fingerprint | Set-Content -LiteralPath $readyTemp -Encoding UTF8
+    Move-Item -LiteralPath $readyTemp -Destination $ready
+    Write-Host "Recorded pipeline preparation passed. Log: $env:LARP_LOG_FILE" -ForegroundColor Green
+    Write-Host 'Game not launched. Use -Action Play for the next test.'
+} else {
+    if (!(Test-Path -LiteralPath $ready) -or !(Test-Path -LiteralPath $exe)) {
+        throw 'No successful recorded preparation for this revision. Run -Action Prepare first.'
+    }
+    if ((Get-Content -LiteralPath $ready -Raw).Trim() -ne (Fingerprint)) {
+        throw 'Pipeline history, graphics settings, executable or driver changed. Run -Action Prepare again; existing blobs are preserved.'
+    }
+    # Available physical memory at launch is a controlled test condition.
+    # Do not kill other programs, change pagefile settings or trim caches.
+    $os = Get-CimInstance Win32_OperatingSystem
+    $freeMB = [math]::Floor([double]$os.FreePhysicalMemory / 1024)
+    Write-Host "Physical RAM available before Play: $freeMB MB (required $MinFreeRamMB MB)"
+    if ($freeMB -lt $MinFreeRamMB) {
+        throw 'Insufficient available physical RAM for a controlled test. Close unused applications or restart Windows; do not delete the pipeline cache.'
+    }
+    # Keep the latest story state before every actual gameplay test.
+    $saveRoot = "$root\data\7952987A"
+    if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
+    function SaveManifest([string]$base) {
+        $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
+        if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+            throw 'Unexpected link in story data; refusing backup.'
+        }
+        $items | Where-Object { !$_.PSIsContainer } | ForEach-Object {
+            $rel = $_.FullName.Substring($base.Length + 1)
+            "$( (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash ) $rel"
+        } | Sort-Object
+    }
+    function BackupStory([string]$label) {
+        $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $backup = "G:\VICTORY-BACKUPS\NEXUS-R4-$label-$backupStamp"
+        $before = @(SaveManifest $saveRoot)
+        if (!$before.Count) { throw 'Story data is empty.' }
+        New-Item -ItemType Directory -Path $backup | Out-Null
+        & robocopy $saveRoot "$backup\7952987A" /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
+        if ($LASTEXITCODE -ge 8) { throw 'Story backup failed.' }
+        $after = @(SaveManifest "$backup\7952987A")
+        $sourceAfter = @(SaveManifest $saveRoot)
+        if ($before.Count -ne $after.Count -or (Compare-Object $before $after) -or
+            $before.Count -ne $sourceAfter.Count -or (Compare-Object $before $sourceAfter)) {
+            throw 'Story backup verification failed or source changed during copying.'
+        }
+        $before | Set-Content -LiteralPath "$backup\SHA256-SAVES.txt" -Encoding UTF8
+        Write-Host "Verified story backup: $backup"
+    }
+    BackupStory 'PRE-PLAY'
+    Set-Location $runtime
+    $env:LARP_LOG_FILE = "$root\logs\play-R4-$stamp.log"
+    # Detailed per-chunk timelines are an opt-in diagnostic, not the
+    # normal FPS baseline. Standard hitch and memory reports remain on.
+    if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
+    Write-Host "R4 profile: $profileName | Reflex=$env:LARP_REFLEX | FG=OFF | TraceHitches=$TraceHitches"
+    Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
+    $playError = $null
+    try {
+        Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
+    } catch {
+        $playError = $_
+    } finally {
+        # A crash must not skip the recovery copy, nor make it look like a
+        # verified clean shutdown. Preserve the original game error.
+        try {
+            if (Get-Process -Name 'vodka*','larp*','game_scarlett_master' -ErrorAction SilentlyContinue) {
+                Write-Warning 'A game or relaunch process remains active; not copying live saves.'
+            } elseif ($null -ne $playError) {
+                BackupStory 'POST-ERROR'
+            } else {
+                BackupStory 'POST-PLAY'
+            }
+        } catch {
+            if ($null -eq $playError) { throw }
+            Write-Warning "Post-error backup failed: $_"
+        } finally {
+            Write-Host "Log: $env:LARP_LOG_FILE"
+        }
+    }
+    if ($null -ne $playError) { throw $playError }
+}
+} finally {
+    $operationLock.Dispose()
+}
