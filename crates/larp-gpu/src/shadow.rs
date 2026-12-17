@@ -2202,7 +2202,7 @@ impl Shadow {
 
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
-        (self.start + self.len).saturating_sub(address)
+        bounded_shadow_remaining(self.start, self.len, address)
     }
 
     /// Bytes from a title address to the end of the host buffer: a copy in
@@ -2210,8 +2210,8 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
-        (self.start + width).saturating_sub(address)
+        let width = if self.owned { self.len.checked_next_multiple_of(1 << 16).unwrap_or(self.len) } else { self.len };
+        bounded_shadow_remaining(self.start, width, address)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2278,8 +2278,10 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        let len = len.min(self.left(address));
+        if len != 0 {
+            list.defer_refresh(self, address as usize, len as usize, ask);
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2291,8 +2293,8 @@ impl Shadow {
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
-        list.refresh_asked(self, address as usize, len as usize)
+        let len = len.min(self.left(address));
+        len == 0 || list.refresh_asked(self, address as usize, len as usize)
     }
 
     /// Whether the copy's card buffer is the layer's own (memory the GPU
@@ -2317,7 +2319,7 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
+        let len = asked.min(self.left(address));
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
@@ -2360,8 +2362,10 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_exact(self, address as usize, len as usize, ask);
+        let len = len.min(self.left(address));
+        if len != 0 {
+            list.defer_exact(self, address as usize, len as usize, ask);
+        }
     }
 
     /// The host buffer's bytes and its creation flags: what every buffer
@@ -6021,6 +6025,21 @@ fn make_window(
 /// Prefix for stride-12 views: 64 KiB modulo 12 is 4, so two preceding
 /// aligned placements cover the other two DWORD-aligned residues.
 const GRID12_SLACK: u64 = 2 * (1 << 16);
+
+// Compute relative bounds without forming a potentially overflowing end
+// address or treating an address before the allocation as inside it.
+fn bounded_shadow_remaining(start: u64, width: u64, address: u64) -> u64 {
+    address.checked_sub(start).map_or(0, |offset| width.saturating_sub(offset))
+}
+
+#[test]
+fn nexus_shadow_remaining_rejects_outside_addresses_without_wrap() {
+    assert_eq!(bounded_shadow_remaining(100, 20, 99), 0);
+    assert_eq!(bounded_shadow_remaining(100, 20, 100), 20);
+    assert_eq!(bounded_shadow_remaining(100, 20, 119), 1);
+    assert_eq!(bounded_shadow_remaining(100, 20, 120), 0);
+    assert_eq!(bounded_shadow_remaining(u64::MAX - 4, 4, u64::MAX - 1), 1);
+}
 
 /// Return heap start, offset within the alias, and alias width. The alias
 /// ends at the main copy's end, never at unallocated or unrelated bytes.
