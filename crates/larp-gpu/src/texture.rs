@@ -153,7 +153,15 @@ struct Through {
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
-const ALIAS_PARTS: u32 = 54;
+const ALIAS_PARTS: u32 = 108;
+
+fn alias_parts(a: [u32; 3], b: [u32; 3]) -> Option<u32> {
+    if a != b || a.contains(&0) {
+        return None;
+    }
+    let count = a[0].checked_mul(a[1])?.checked_mul(a[2])?;
+    (count <= ALIAS_PARTS).then_some(count)
+}
 
 // SAFETY: a device-local buffer only lists record copies with.
 unsafe impl Send for Through {}
@@ -265,17 +273,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     map.insert(key, plan.clone());
                     plan
                 } else {
-                    // Levels times layers (a volume's slices are one part).
-                    let count = |d: &D3D12_RESOURCE_DESC| {
-                        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                            1
-                        } else {
-                            u32::from(d.DepthOrArraySize)
-                        };
-                        u32::from(d.MipLevels) * layers
+                    // A D3D12 subresource index includes the plane after
+                    // mip and array slice. A depth/stencil alias must not
+                    // silently copy only the first plane.
+                    let (Some((from_copy, _)), Some((to_copy, _))) =
+                        (crate::resource::host_side(source), crate::resource::host_side(placed))
+                    else { return false };
+                    let Some(parts) = alias_parts(from_copy.shape(), to_copy.shape()) else {
+                        return false;
                     };
-                    let parts = count(&of_from);
-                    if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                    // Buffer footprints are not a valid staging path for
+                    // multisampled textures.
+                    if of_from.SampleDesc.Count != 1 || of_to.SampleDesc.Count != 1 {
                         return false;
                     }
                     let mut rows = [(); 2]
@@ -763,6 +772,15 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 #[cfg(test)]
 mod nexus_alias_tests {
     use super::*;
+
+    #[test]
+    fn nexus_alias_planes_require_matching_subresource_grids() {
+        assert_eq!(alias_parts([9, 6, 2], [9, 6, 2]), Some(108));
+        assert_eq!(alias_parts([4, 3, 1], [3, 4, 1]), None);
+        assert_eq!(alias_parts([4, 3, 2], [4, 3, 1]), None);
+        assert_eq!(alias_parts([0, 1, 1], [0, 1, 1]), None);
+        assert_eq!(alias_parts([u32::MAX, 2, 2], [u32::MAX, 2, 2]), None);
+    }
 
     #[test]
     fn alias_plans_distinguish_sources_and_invalidate_both_ends() {
