@@ -114,7 +114,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             InterlockedMax(budget[8], given.x, was);
         }
-        eff_count = 0;
+        // The flag is uniform for the entire dispatch. No scratch records
+        // or work-budget updates are required in diagnostic-only mode.
+        return;
     }
     // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
     // rectangle-list indirect argument expansion (3 vertices/rect -> 6
@@ -490,6 +492,22 @@ fn checked_gpu_span(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u6
     Some(at)
 }
 
+// Preserve 64-bit host ranges while passing a 32-bit byte offset to HLSL.
+// Validate the entire read before binding a root SRV (which has no bounds).
+fn checked_srv_span(base: u64, width: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
+    if !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
+        return None;
+    }
+    let address = checked_gpu_span(base, width, offset, bytes)?;
+    if offset.checked_add(bytes)? <= u64::from(u32::MAX) {
+        Some((base, offset as u32))
+    } else if bytes <= u64::from(u32::MAX) {
+        Some((address, 0))
+    } else {
+        None
+    }
+}
+
 /// Shared by ordinary indirect execution and the scratch passes.
 fn record_bytes(
     (kind, stride, records): (u32, u32, u32),
@@ -859,12 +877,11 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
-    let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+    let (base, width) = unsafe { (src.GetGPUVirtualAddress(), src.GetDesc().Width) };
+    let Some((src_gpu, args_offset)) = checked_srv_span(base, width, src_offset, bytes) else {
+        return false;
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if budget == 0 || !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -955,41 +972,21 @@ fn record_clamp_at(
     } else {
         bytes
     };
-    if checked_gpu_span(src_base, src_width, src_offset, bytes).is_none() {
+    let Some((src_gpu, args_offset)) = checked_srv_span(src_base, src_width, src_offset, bytes) else {
         return false;
-    }
-    let Some(dst_gpu) = checked_gpu_span(dst_base, dst_width, dst_at, dst_bytes) else { return false; };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || budget == 0 || !budget.is_multiple_of(4) {
-        return false;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
     };
+    let Some(dst_gpu) = checked_gpu_span(dst_base, dst_width, dst_at, dst_bytes) else { return false; };
+    if !dst_gpu.is_multiple_of(4) || budget == 0 || !budget.is_multiple_of(4) {
+        return false;
+    }
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let (base, width) = unsafe { (buf.GetGPUVirtualAddress(), buf.GetDesc().Width) };
-            if !base.is_multiple_of(4) || checked_gpu_span(base, width, off, 4).is_none() {
+            let Some((gpu, offset)) = checked_srv_span(base, width, off, 4) else {
                 return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
+            };
+            (gpu, 1u32, offset)
         }
         None => (src_gpu, 0u32, 0u32),
     };
@@ -1121,6 +1118,20 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_indirect_srv_span_rebases_without_losing_bounds() {
+        let high = 1u64 << 32;
+        assert_eq!(checked_srv_span(0x1000, 128, 116, 12), Some((0x1000, 116)));
+        assert_eq!(checked_srv_span(0x1000, high + 12, high, 12), Some((0x1000 + high, 0)));
+        assert_eq!(checked_srv_span(0x1000, high + 8, high - 4, 12), Some((0x1000 + high - 4, 0)));
+        assert!(checked_srv_span(0x1000, 128, 120, 12).is_none());
+        assert!(checked_srv_span(0, 128, 0, 12).is_none());
+        assert!(checked_srv_span(0x1001, 128, 0, 12).is_none());
+        assert!(checked_srv_span(0x1000, 128, 2, 12).is_none());
+        assert!(checked_srv_span(u64::MAX - 3, 128, 4, 12).is_none());
+        assert!(checked_srv_span(0x1000, u64::MAX, 0, high).is_none());
+    }
 
     #[test]
     fn nexus_indirect_host_span_rejects_overflow_and_out_of_bounds() {
