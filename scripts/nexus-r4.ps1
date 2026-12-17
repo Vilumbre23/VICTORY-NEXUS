@@ -68,6 +68,7 @@ $env:LARP_PRELOAD_NO_DEPTH = 'auto'
 $env:LARP_NEXUS_DRAWN_FREE_MB = '4096'
 $env:LARP_NEXUS_UNSEEN_FREE_MB = '6144'
 $env:LARP_NEXUS_RECHECK_PRELOAD = '1'
+$env:LARP_NEXUS_TRIM_UNUSED = '1'
 $env:LARP_REFLEX = if ($ReflexOff) { 'off' } else { 'on' }
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_UPSCALER = 'dlss'
