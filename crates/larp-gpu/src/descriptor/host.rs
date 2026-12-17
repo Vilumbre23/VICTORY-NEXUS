@@ -3166,6 +3166,16 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+// Preserve legitimate console views that extend into padding, but never
+// publish a wrapped address or length to the shadow/refresh tracker.
+fn checked_view_range(base: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    if element == 0 { return None; }
+    let address = base.checked_add(first.checked_mul(element)?)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    address.checked_add(bytes)?;
+    Some((address, bytes))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -3192,10 +3202,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -3289,10 +3296,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -5561,6 +5565,15 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    #[test]
+    fn nexus_srv_uav_refresh_range_rejects_wrap_but_keeps_valid_padding() {
+        assert_eq!(checked_view_range(4096, 3, 2, 12), Some((4132, 24)));
+        assert_eq!(checked_view_range(4096, 3, 0, 12), Some((4132, 0)));
+        assert!(checked_view_range(u64::MAX - 3, 0, 1, 4).is_none());
+        assert!(checked_view_range(4096, u64::MAX, 1, 12).is_none());
+        assert!(checked_view_range(4096, 0, 1, 0).is_none());
     }
 
     #[test]
