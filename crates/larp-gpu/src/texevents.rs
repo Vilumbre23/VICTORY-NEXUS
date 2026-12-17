@@ -1846,6 +1846,32 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+// A fixed take from the ordered set starves high addresses whenever
+// the first WATCH_MOST textures remain incomplete. Resume after the
+// previous pass and wrap once, without increasing its work budget.
+fn nexus_filled_batch(pending: &BTreeSet<u64>, after: Option<u64>, limit: usize) -> Vec<u64> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    match after {
+        Some(last) => pending.range((Excluded(last), Unbounded))
+            .chain(pending.range(..=last)).copied().take(limit).collect(),
+        None => pending.iter().copied().take(limit).collect(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_filled_watch_reaches_high_addresses_and_wraps() {
+    let mut pending: BTreeSet<u64> = (0..600).collect();
+    let first = nexus_filled_batch(&pending, None, 256);
+    assert_eq!(first, (0..256).collect::<Vec<_>>());
+    let second = nexus_filled_batch(&pending, first.last().copied(), 256);
+    assert_eq!(second, (256..512).collect::<Vec<_>>());
+    pending.remove(&511);
+    let third = nexus_filled_batch(&pending, second.last().copied(), 256);
+    assert_eq!(third, (512..600).chain(0..168).collect::<Vec<_>>());
+    assert_eq!(nexus_filled_batch(&BTreeSet::new(), Some(1), 256), Vec::<u64>::new());
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
@@ -1856,7 +1882,14 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    static CURSOR: Mutex<Option<u64>> = Mutex::new(None);
+    let addresses = {
+        let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = lacking();
+        let batch = nexus_filled_batch(&pending, *cursor, WATCH_MOST);
+        *cursor = batch.last().copied();
+        batch
+    };
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
