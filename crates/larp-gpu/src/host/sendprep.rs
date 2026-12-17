@@ -268,13 +268,6 @@ impl Prefix {
     }
 }
 
-/// Whether `copy`'s refresh of `[from, to)` meets a write of another copy
-/// (owner 0, a read-back or a card copy of unknown copy, is another to every
-/// copy: a copy is never at address 0).
-fn meets_other(p: &Prefix, copy: usize, from: usize, to: usize) -> bool {
-    super::touches_other(&p.written, &p.by_copy, copy, from, to)
-}
-
 /// Why `rest` is not closed against the prefix `p`, if it is not.
 fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     if rest.iter().any(|s| s.run) {
@@ -286,10 +279,14 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     if p.written.is_empty() {
         return None;
     }
+    let owners = super::CopyRangeIndex::new(&p.by_copy);
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
             let hit = match kind {
-                K_REFRESH => meets_other(p, copy, a, b),
+                // Preserve the original conflict policy, including
+                // readback owner zero. Build the index only on overlap.
+                K_REFRESH => super::touches(&p.written, a, b)
+                    && owners.overlaps(a, b).any(|&(o, _, _)| o != copy),
                 _ => super::touches(&p.written, a, b),
             };
             if hit {
