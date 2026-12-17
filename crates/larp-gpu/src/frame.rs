@@ -243,6 +243,16 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+// Only a blocking wait may consume a missed tick immediately. Polls
+// retain their timeout contract and never borrow the blocking shortcut.
+fn catch_up_tick(tick: u64, wait: Duration, limit: Duration, last: u64, poll: bool) -> (u64, Duration) {
+    if !poll && limit >= wait && tick > last.saturating_add(1) {
+        (tick - 1, Duration::ZERO)
+    } else {
+        (tick, wait)
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -258,7 +268,7 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (tick, wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let poll = limit < clock_interval();
@@ -272,17 +282,10 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
+    let (tick, wait) = catch_up_tick(tick, wait, limit, last(kind).load(Ordering::Relaxed), poll);
     #[cfg(feature = "replay")]
     let wait = diagnostic_wait(unpaced(), !poll, wait);
-    let wait_us = wait.min(limit).as_micros() as u64;
-    crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    let wait_started = Instant::now();
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT
@@ -291,11 +294,16 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    // Actual elapsed time includes OS scheduling overshoot rather than
+    // pretending that the requested sleep was always exact.
+    let wait_us = if wait.min(limit).is_zero() { 0 } else { wait_started.elapsed().as_micros() as u64 };
+    crate::framewaits::slept(wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, wait_us);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -382,6 +390,15 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn nexus_missed_tick_catchup_never_changes_poll_or_short_timeout() {
+        let wait = Duration::from_millis(5);
+        assert_eq!(catch_up_tick(9, wait, SIXTIETH, 5, false), (8, Duration::ZERO));
+        assert_eq!(catch_up_tick(9, wait, wait, 5, true), (9, wait));
+        assert_eq!(catch_up_tick(9, wait, Duration::from_millis(1), 5, false), (9, wait));
+        assert_eq!(catch_up_tick(9, wait, SIXTIETH, 8, false), (9, wait));
     }
 
     #[test]
