@@ -1919,6 +1919,18 @@ fn spawn_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> std::io::R
     std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let _listing = listing;
         let began = Instant::now();
+        // The indirect clamp is a layer-owned PSO, not a recorded title PSO.
+        // Create it during startup on the actual host device, not on the
+        // first indirect draw/dispatch of the world.
+        if !OFFLINE_REPLAY.load(Ordering::Relaxed)
+            && std::env::var_os("LARP_NEXUS_PREWARM_INDIRECT").is_some_and(|v| v == "1")
+            && crate::host::host().is_some()
+        {
+            let started = Instant::now();
+            let ready = crate::indirect::own_pipeline().is_some();
+            tracing::info!(ready, ms = started.elapsed().as_secs_f64() * 1000.0,
+                "NEXUS indirect clamp startup preparation");
+        }
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
         if !lazy {
