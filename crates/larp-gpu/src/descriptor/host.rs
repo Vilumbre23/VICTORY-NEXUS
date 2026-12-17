@@ -3351,7 +3351,7 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
         return None;
     }
     let shift = start % 16;
-    let dwords = if bytes == 0 { 0 } else { u32::try_from((shift + bytes) / 4).ok()? };
+    let dwords = if bytes == 0 { 0 } else { u32::try_from(shift.checked_add(bytes)? / 4).ok()? };
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
@@ -3916,8 +3916,9 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    let read = b.FirstElement.checked_mul(element)
+        .and_then(|offset| base.checked_add(offset)).ok_or(NotFed::Outside)?;
+    let bytes = u64::from(b.NumElements).checked_mul(element).ok_or(NotFed::Outside)?;
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
@@ -4016,7 +4017,11 @@ fn buffer_srv_on(
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = buffer.FirstElement.checked_add(start / element) else {
+            null_buffer(w::PAST_END);
+            return None;
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -4138,7 +4143,11 @@ fn buffer_uav_inner(
             null_buffer(w::OFF_ELEMENT);
             return Ok(None);
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = buffer.FirstElement.checked_add(offset / element) else {
+            null_buffer(w::PAST_END);
+            return Ok(None);
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
@@ -5538,6 +5547,15 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    #[test]
+    fn nexus_raw_window_checks_overflow_and_preserves_empty_views() {
+        assert_eq!(raw_window(12, 1, 2, 12), Some((4, 8, 8)));
+        assert_eq!(raw_window(12, 1, 0, 12), Some((4, 0, 8)));
+        assert!(raw_window(u64::MAX, 1, 1, 4).is_none());
+        assert!(raw_window(0, u64::MAX, 1, 12).is_none());
+        assert!(raw_window(12, 0, u32::MAX, u32::MAX - 3).is_none());
     }
 
     #[test]
