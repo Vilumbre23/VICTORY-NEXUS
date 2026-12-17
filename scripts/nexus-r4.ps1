@@ -11,6 +11,10 @@ param(
     [string]$Action = 'Prepare',
     [string]$GameExe = 'D:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe',
     [switch]$WithVice,
+    [switch]$Online,
+    [string]$Server = '127.0.0.1:7777',
+    [ValidatePattern('^[A-Za-z0-9_ -]{1,32}$')][string]$PlayerName = 'NexusPlayer',
+    [switch]$AskServerPassword,
     [switch]$TraceHitches,
     [switch]$GateRetry,
     [switch]$ReflexOff,
@@ -40,7 +44,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
 if ($gitState) { throw 'Checkout has local changes.' }
 $runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12))
 $exe = Join-Path $runtime 'vodka.exe'
-$profileName = if ($WithVice) { 'vice' } else { 'clean' }
+if ($Online -and $WithVice) { throw 'VICE and Online must use separate profiles.' }
+if ($Online -and $Server -notmatch '^[A-Za-z0-9.-]+:[0-9]{1,5}$') { throw 'Use host:port for direct connection.' }
+if ($Online) {
+    $port = [int]($Server.Split(':')[-1])
+    if ($port -lt 1 -or $port -gt 65535) { throw 'Invalid server port.' }
+}
+$profileName = if ($Online) { 'revived-169' } elseif ($WithVice) { 'vice' } else { 'clean' }
 if ($ReflexOff) { $profileName += '-reflex-off' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
 $game = Split-Path $GameExe -Parent
@@ -50,12 +60,13 @@ foreach ($p in @($GameExe, "$root\data\7952987A\saves", "$root\cache\pipelines\c
 foreach ($p in @("$root\logs","$root\temp")) {
     New-Item -ItemType Directory -Path $p -Force | Out-Null
 }
-Get-ChildItem Env: | Where-Object Name -like 'LARP_*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 $env:TEMP = "$root\temp"
 $env:TMP = "$root\temp"
 $env:CARGO_TARGET_DIR = "$root\build"
 $env:CARGO_BUILD_JOBS = '6'
-$env:LARP_DATA_DIR = "$root\data"
+$dataRoot = "$root\data"
+$env:LARP_DATA_DIR = $dataRoot
 $env:LARP_CACHE_DIR = "$root\cache"
 $env:LARP_GAME_DIR = $game
 $env:LARP_SHADER_REPLACE = "$runtime\shader-replace"
@@ -88,7 +99,9 @@ $env:LARP_FRAME_RATE = '60'
 $env:LARP_NO_MODS = '1'
 # PrepareRecordedPipelines never calls mods::load_mods. Set the same
 # environment identity as Play, without executing any native plugins.
-    if ($WithVice) {
+    if ($Online) {
+        . "$PSScriptRoot\nexus-revived-profile.ps1"
+    } elseif ($WithVice) {
         $mods = "$root\mods\vice"
         foreach ($name in @('ViceHook.dll','Kerosene.asi','Kerosene')) {
             if (!(Test-Path -LiteralPath "$mods\$name")) { throw "VICE missing: $name" }
@@ -139,14 +152,14 @@ function Fingerprint {
         blobs = (BlobInventory)
         runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
         profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
-        mods = @(if ($WithVice) {
+        mods = @(if ($WithVice -or $Online) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
         })
         adapter = @(Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { "$($_.PNPDeviceID)|$($_.DriverVersion)" })
         game = (Get-FileHash -LiteralPath $GameExe -Algorithm SHA256).Hash
         replacement = @(Get-ChildItem -LiteralPath "$runtime\shader-replace" -File -Recurse | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)" })
         # Title::settings_file replaces the storage directory name, not a child of it.
-        title_settings = $(if (Test-Path -LiteralPath "$root\data\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$root\data\7952987A\settings.ini").Hash } else { 'absent' })
+        title_settings = $(if (Test-Path -LiteralPath "$dataRoot\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$dataRoot\7952987A\settings.ini").Hash } else { 'absent' })
     } | ConvertTo-Json -Depth 4 -Compress
 }
 if ($Action -eq 'Prepare') {
@@ -221,7 +234,7 @@ if ($Action -eq 'Prepare') {
         }
         Remove-Item -LiteralPath $ready
     }
-    if ($WithVice -and ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
+    if (($WithVice -or $Online) -and ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
         (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi'))) {
         throw 'Unexpected native loader beside the newly built runtime.'
     }
@@ -251,7 +264,7 @@ if ($Action -eq 'Prepare') {
         throw 'Insufficient available physical RAM for a controlled test. Close unused applications or restart Windows; do not delete the pipeline cache.'
     }
     # Keep the latest story state before every actual gameplay test.
-    $saveRoot = "$root\data\7952987A"
+    $saveRoot = "$dataRoot\7952987A"
     if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
     function SaveManifest([string]$base) {
         $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
@@ -265,7 +278,7 @@ if ($Action -eq 'Prepare') {
     }
     function BackupStory([string]$label) {
         $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-        $backup = "G:\VICTORY-BACKUPS\NEXUS-R4-$label-$backupStamp"
+        $backup = "G:\VICTORY-BACKUPS\NEXUS-R4-$profileName-$label-$backupStamp"
         $before = @(SaveManifest $saveRoot)
         if (!$before.Count) { throw 'Story data is empty.' }
         New-Item -ItemType Directory -Path $backup | Out-Null
@@ -282,7 +295,22 @@ if ($Action -eq 'Prepare') {
     }
     BackupStory 'PRE-PLAY'
     Set-Location $runtime
-    $env:LARP_LOG_FILE = "$root\logs\play-R4-$stamp.log"
+    $env:LARP_LOG_FILE = "$root\logs\play-R4-$profileName-$stamp.log"
+    if ($Online) {
+        if ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
+            (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi')) { throw 'Unexpected native loader beside core.' }
+        $env:REVIVED_SERVER = $Server
+        $env:REVIVED_NAME = $PlayerName
+        $env:REVIVED_ENABLED = '1'
+        $env:REVIVED_LOG = "$root\logs\revived-R4-$stamp.log"
+        $env:REVIVED_CLIENT_STATUS = "$root\logs\revived-R4-$stamp.json"
+        if ($AskServerPassword) {
+            $secret = Read-Host 'Server password' -AsSecureString
+            $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+            try { $env:REVIVED_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr); $secret.Dispose() }
+        }
+        Write-Host "Online: $Server | $PlayerName | isolated data: $dataRoot"
+    }
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
@@ -314,5 +342,7 @@ if ($Action -eq 'Prepare') {
     if ($null -ne $playError) { throw $playError }
 }
 } finally {
-    $operationLock.Dispose()
+    try {
+        Get-ChildItem Env: | Where-Object Name -like 'REVIVED_*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    } finally { $operationLock.Dispose() }
 }
