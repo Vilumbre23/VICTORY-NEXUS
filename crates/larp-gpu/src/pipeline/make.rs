@@ -1342,6 +1342,21 @@ fn process_memory_mb() -> (usize, usize) {
 }
 
 const FIRST_WARNING: Duration = Duration::from_secs(5);
+// Essential dispatches cannot be dropped safely. If their producer is
+// stuck for this long, terminate with evidence rather than feed the title
+// watchdog forever or execute with stale culling counts.
+const REQUIRED_PSO_LIMIT: Duration = Duration::from_secs(180);
+
+fn required_wait_expired(limit: Option<Duration>, elapsed: Duration) -> bool {
+    limit.is_none() && elapsed >= REQUIRED_PSO_LIMIT
+}
+
+#[test]
+fn nexus_required_pso_watchdog_does_not_turn_into_a_dropped_dispatch() {
+    assert!(!required_wait_expired(None, REQUIRED_PSO_LIMIT - Duration::from_millis(1)));
+    assert!(required_wait_expired(None, REQUIRED_PSO_LIMIT));
+    assert!(!required_wait_expired(Some(Duration::from_secs(4)), REQUIRED_PSO_LIMIT));
+}
 
 fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     if elapsed < *next {
@@ -1376,6 +1391,12 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
                 "pipeline: a draw or dispatch is still waiting for it"
             );
         }
+        if required_wait_expired(limit, elapsed) && p.made.get().is_none() {
+            crate::host::fail(format_args!(
+                "required pipeline {} did not publish after {} seconds (frame {frame}, shaders {:?})",
+                p.key(), elapsed.as_secs(), p.shaders
+            ));
+        }
         if limit.is_some_and(|max| elapsed >= max) {
             if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -1392,10 +1413,7 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
         if p.made.get().is_some() || (limit.is_some() && p.slow.load(Ordering::Relaxed)) {
             break;
         }
-        let mut delay = Duration::from_secs(1);
-        if let Some(max) = limit {
-            delay = delay.min(max.saturating_sub(started.elapsed()));
-        }
+        let delay = Duration::from_secs(1).min(limit.unwrap_or(REQUIRED_PSO_LIMIT).saturating_sub(started.elapsed()));
         drop(done.wait_timeout(held, delay).unwrap_or_else(|e| e.into_inner()));
     }
 }
