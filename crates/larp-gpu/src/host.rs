@@ -13160,6 +13160,13 @@ impl HostList {
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.uses_versioned::<false>(resource, copy, wanted).0
+    }
+
+    /// Alias reads need the version alongside the use transition. Return
+    /// both under the same lock instead of looking up Named a second time.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uses_versioned<const VERSION: bool>(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> (bool, u64) {
         let write = wanted & WRITE_STATES != 0;
         if write && twin_versioning() {
             // Preserve synchronized depth/twin pairs of unrelated resources;
@@ -13171,13 +13178,17 @@ impl HostList {
         }
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
-        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        // A console write may be illegal for this host format (for example
+        // a depth texture's UAV is its twin). It still changes the source
+        // generation. Only actual reads can use the repeated-use fast path.
+        let cacheable = !write && !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
         let slot = used_lately_slot(copy_ptr);
         if cacheable
             && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
             && self.used_lately_wanted[slot].load(Ordering::Relaxed) == wanted
         {
-            return false;
+            let version = if VERSION { self.alias_write_version(copy) } else { 0 };
+            return (false, version);
         }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -13192,7 +13203,7 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let class = use_class(wanted);
-        let (before, _new) = {
+        let (before, _new, version) = {
             self.mark_dirty(DIRTY_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
@@ -13212,7 +13223,7 @@ impl HostList {
             } else {
                 self.used_lately_copy[slot].store(0, Ordering::Relaxed);
             }
-            (before, new)
+            (before, new, if VERSION { n.write_version } else { 0 })
         };
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
@@ -13225,7 +13236,7 @@ impl HostList {
             crate::barriers::used(self, resource as usize, needed, std::panic::Location::caller());
         }
         if before == class {
-            return false;
+            return (false, version);
         }
         self.uses_changed.fetch_add(1, Ordering::Relaxed);
         // (A texture the list names first has no draw of the list that
@@ -13233,7 +13244,7 @@ impl HostList {
         if write && before != 0 {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        (true, version)
     }
 
     /// How often a texture the list names went from another use to one

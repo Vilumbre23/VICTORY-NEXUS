@@ -348,8 +348,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // update of another alias. Track the write generation per destination.
     // Keep the existing state tracking before deciding whether to copy.
     let (written, version) = crate::resource::host_side(source).map_or((false, 0), |(copy, _)| {
-        let changed = list.uses(source, &copy, COPY_SOURCE);
-        (changed, list.alias_write_version(&copy))
+        list.uses_versioned::<true>(source, &copy, COPY_SOURCE)
     });
     let first = list.alias_source_changed(placed as usize, source as usize, version);
     if !first && !written {
