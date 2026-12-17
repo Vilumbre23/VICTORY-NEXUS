@@ -128,7 +128,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            if v.pairs * 2 < adapt::PAIRS { adapt::RETRY } else { adapt::HOLD }.as_secs(),
         );
     }
 }
@@ -167,10 +167,62 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: Vec<usize>) {
+fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
+    }
+}
+
+// Recording-wide reference membership adapted from VODKA v0.7.7.
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index. Pins move to Inner at each handover and
+/// cannot be released while the front is still open. Never evict a key:
+/// a collision or overflow must not acquire a second pin.
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
     }
 }
 
@@ -184,9 +236,7 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    retained: Retained,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -210,13 +260,12 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -236,10 +285,10 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
+        self.retained.clear();
+        release_refs(self.refs.drain(..));
+        if self.refs.capacity() > 512 {
+            self.refs = Vec::new();
         }
     }
 
@@ -306,15 +355,14 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            // Pins span the recording; preserve the front's allocation
+            // instead of growing a new Vec for each chunk.
+            inner.refs.append(&mut self.refs);
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
@@ -1567,6 +1615,11 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
+            // Pooled back lists are not dropped immediately. Clear abandoned
+            // FG input ownership before reusing their identity.
+            if *self.abandoned.get_mut() {
+                crate::dlssfg::discard_recording(inner.back as This);
+            }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
@@ -1813,21 +1866,42 @@ fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, Option<PendingRanks>) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    // Allocate and rank heavy batches before excluding every translator.
+    // A recording that completes meanwhile cannot re-enter READY.
+    let ranks = (pending.len() >= 4).then(|| pending_ranks(pending));
+    let mut matched = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::new();
+    if ranks.is_some() {
+        matched.resize_with(pending.len(), || None);
+    }
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0);
+        return (None, 0, ranks);
     }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
+    if ready.queue.len() >= 16 && let Some(ranks) = ranks.as_ref() {
+        ready.queue.retain(|rec| {
+            if !rec.done() && let Some(&i) = ranks.get(&Arc::as_ptr(rec))
+                && matched[i].is_none()
+            {
+                matched[i] = Some(rec.clone());
+                false
+            } else {
+                true
+            }
+        });
+        promoted.extend(matched.iter_mut().filter_map(Option::take));
+    } else {
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                promoted.push(r);
+            }
         }
     }
     let mut ordered = promoted.into_iter();
@@ -1837,7 +1911,36 @@ fn promote_pending(
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
-    (first, wake)
+    (first, wake, ranks)
+}
+
+type PendingRanks = std::collections::HashMap<*const Recording, usize>;
+
+// Rank once per submission, outside READY. Subsequent steals scan the
+// queue once rather than comparing every pending list against every queued
+// list while excluding the translator workers.
+fn pending_ranks(pending: &[Arc<Recording>]) -> PendingRanks {
+    let mut ranks = std::collections::HashMap::with_capacity(pending.len());
+    for (rank, rec) in pending.iter().enumerate() {
+        ranks.entry(Arc::as_ptr(rec)).or_insert(rank);
+    }
+    ranks
+}
+
+fn claim_ranked(
+    ready: &mut VecDeque<Arc<Recording>>,
+    ranks: &PendingRanks,
+) -> Option<Arc<Recording>> {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, rec) in ready.iter().enumerate() {
+        if !rec.done() && let Some(&rank) = ranks.get(&Arc::as_ptr(rec)) {
+            if best.is_none_or(|(_, current)| rank < current) {
+                best = Some((index, rank));
+                if rank == 0 { break; }
+            }
+        }
+    }
+    ready.remove(best?.0)
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1860,8 +1963,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // The usual submission fits inline. Large batches spill normally;
+    // every slot still owns its Recording until ordered resolution below.
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 16]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1918,8 +2023,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let (first, wake, ranks) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
+        // slots retains every ranked recording, even after pending.retain
+        // removes completed work. The raw pointer keys cannot be recycled
+        // for unrelated recordings while this submission drains.
         if let Some(rec) = first {
             run_inline(rec);
         }
@@ -1934,14 +2042,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
+                    if let Some(ranks) = &ranks {
+                        claim_ranked(&mut ready.queue, ranks)
+                    } else {
+                        let mut found = None;
+                        for rec in &pending {
+                            if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                                found = ready.queue.remove(pos);
+                                break;
+                            }
                         }
+                        found
                     }
-                    found
                 };
                 if let Some(rec) = claimed {
                     run_inline(rec);
@@ -3332,7 +3444,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3383,7 +3495,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3412,13 +3524,55 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake, _) = promote_pending(&mut pending, &queue, true);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn nexus_ranked_steal_preserves_unrelated_fifo_and_priority() {
+        let urgent: Vec<_> = (0..8).map(|_| job(false)).collect();
+        let other: Vec<_> = (0..3).map(|_| job(false)).collect();
+        let ranks = pending_ranks(&urgent);
+        let mut ready = VecDeque::from([other[0].clone(), urgent[5].clone(), other[1].clone(),
+            urgent[2].clone(), urgent[7].clone(), other[2].clone()]);
+        for rank in [2, 5, 7] {
+            let claimed = claim_ranked(&mut ready, &ranks).unwrap();
+            assert!(Arc::ptr_eq(&claimed, &urgent[rank]));
+        }
+        assert!(claim_ranked(&mut ready, &ranks).is_none());
+        assert!(ready.iter().zip(&other).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(ready.len(), other.len());
+    }
+
+    #[test]
+    fn nexus_bulk_promotion_preserves_rank_and_background_fifo() {
+        let background: Vec<_> = (0..20).map(|_| job(false)).collect();
+        let urgent: Vec<_> = (0..4).map(|_| job(true)).collect();
+        for (i, rec) in urgent.iter().enumerate() {
+            rec.handed_words.store((i as u64 + 1) * 100, Release);
+        }
+        let mut items = VecDeque::from(background.clone());
+        for (i, rec) in urgent.iter().enumerate() {
+            items.insert(i * 3, rec.clone());
+        }
+        let queue = Mutex::new(ReadyQueue { queue: items, idle: 2 });
+        let mut pending = urgent.clone();
+        let (first, wake, ranks) = promote_pending(&mut pending, &queue, true);
+        assert!(Arc::ptr_eq(&first.unwrap(), &urgent[3]));
+        let ranks = ranks.expect("bulk promotion keeps its ranking");
+        for (rank, rec) in urgent.iter().rev().enumerate() {
+            assert_eq!(ranks.get(&Arc::as_ptr(rec)), Some(&rank));
+        }
+        assert_eq!(wake, 2);
+        let ready = held(&queue);
+        let expected = urgent[..3].iter().rev().chain(background.iter());
+        assert_eq!(ready.queue.len(), 23);
+        assert!(ready.queue.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 
     #[test]
@@ -4156,6 +4310,21 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.get_mut().unwrap().leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn nexus_retains_each_object_once_across_interleaved_binds_and_overflow() {
+        let mut retained = super::Retained::default();
+        // Force the same starting hash slot and overflow the inline table.
+        for i in 1..=80 {
+            assert!(retained.insert(i * 1024));
+        }
+        for i in (1..=80).rev() {
+            assert!(!retained.insert(i * 1024));
+        }
+        retained.clear();
+        assert!(retained.insert(1024));
+        assert!(!retained.insert(1024));
     }
 
     #[test]

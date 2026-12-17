@@ -213,7 +213,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -230,14 +230,23 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
+        if bytes == u64::MAX || bytes == 0 {
+            return None;
+        }
+        let range_base = total;
+        let mut end = total.checked_add(bytes)?;
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
-            let sub = start + i as u32;
+            footprint.Offset = footprint.Offset.checked_add(range_base)?;
+            end = end.max(crate::texture::padded_footprint_end(&footprint, rows)?);
+            let sub = start.checked_add(i as u32)?;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            parts.push(crate::texture::Part { mip: base.checked_add(mip)?, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        if end > isize::MAX as u64 {
+            return None;
+        }
+        total = end;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -1242,7 +1251,7 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        crate::texture::detile_into(&late.shape.layout, tiled, at, f.total, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
     if !matches!(*late.state(), Bytes::Reading) {
@@ -1335,8 +1344,17 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
         .unwrap_or_else(|| crate::mips::pool_workers(logical))
 }
 
+// Aligned-page distribution adapted from VODKA v0.7.7.
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    if count <= 1 {
+        return 0;
+    }
+    // SplitMix64 finalizer on the page number so aligned strides also spread
+    // across readers, while every event for a page keeps the same reader.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
 }
 
 /// Route only over successful starts. With no readers the drain still
@@ -1846,6 +1864,32 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+// A fixed take from the ordered set starves high addresses whenever
+// the first WATCH_MOST textures remain incomplete. Resume after the
+// previous pass and wrap once, without increasing its work budget.
+fn nexus_filled_batch(pending: &BTreeSet<u64>, after: Option<u64>, limit: usize) -> Vec<u64> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    match after {
+        Some(last) => pending.range((Excluded(last), Unbounded))
+            .chain(pending.range(..=last)).copied().take(limit).collect(),
+        None => pending.iter().copied().take(limit).collect(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_filled_watch_reaches_high_addresses_and_wraps() {
+    let mut pending: BTreeSet<u64> = (0..600).collect();
+    let first = nexus_filled_batch(&pending, None, 256);
+    assert_eq!(first, (0..256).collect::<Vec<_>>());
+    let second = nexus_filled_batch(&pending, first.last().copied(), 256);
+    assert_eq!(second, (256..512).collect::<Vec<_>>());
+    pending.remove(&511);
+    let third = nexus_filled_batch(&pending, second.last().copied(), 256);
+    assert_eq!(third, (512..600).chain(0..168).collect::<Vec<_>>());
+    assert_eq!(nexus_filled_batch(&BTreeSet::new(), Some(1), 256), Vec::<u64>::new());
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
@@ -1856,7 +1900,14 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    static CURSOR: Mutex<Option<u64>> = Mutex::new(None);
+    let addresses = {
+        let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = lacking();
+        let batch = nexus_filled_batch(&pending, *cursor, WATCH_MOST);
+        *cursor = batch.last().copied();
+        batch
+    };
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -4047,7 +4098,7 @@ fn feed_made(
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -6097,9 +6148,31 @@ mod registry_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 8), 1);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let index = shard_index(page, count);
+                assert!(index < count);
+                assert_eq!(shard_index(page + 0xfff, count), index);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_spread_aligned_addresses_across_available_readers() {
+        for expected in [
+            &[10, 6][..],
+            &[6, 5, 5],
+            &[6, 2, 4, 4],
+            &[0, 1, 2, 2, 6, 1, 2, 2],
+        ] {
+            let mut hits = vec![0; expected.len()];
+            for i in 0..16 {
+                hits[shard_index(0x1000_0000 + i * 0x1_0000, expected.len())] += 1;
+            }
+            assert_eq!(hits, expected);
+        }
     }
 
     #[test]
@@ -6108,7 +6181,7 @@ mod registry_tests {
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
         let hosted = Hosted::for_compaction_test(0);
         let shards = [Shard::default(), Shard::default()];
-        let events = [0x1000, 0x2000, 0x3000, 0x1000, 0x2000, 0x1000]
+        let events = [0x1000, 0x2000, 0x9000, 0x1000, 0x2000, 0x1000]
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
         for late in &events {
             shards[shard_index(late.address, shards.len())].push(late.clone());

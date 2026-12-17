@@ -2644,6 +2644,7 @@ fn execute_indirect_with(
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
     let mut ran = false;
+    let mut rejection = "unsupported signature";
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -2652,6 +2653,10 @@ fn execute_indirect_with(
         let mut records = source
             .filter(|_| count.is_null() || counter.is_some())
             .and_then(|src| crate::indirect::records(spec, src, counter));
+        rejection = if records.is_some() { "draw state or pipeline rejected" }
+            else if source.is_none() { "missing argument resource" }
+            else if !count.is_null() && counter.is_none() { "missing count resource" }
+            else { "invalid argument/count range or stride" };
         // A valid zero-count command reads no argument records and cannot
         // affect a query. In particular, offset == width needs no shadow.
         if max == 0 && records.is_some() {
@@ -2697,7 +2702,10 @@ fn execute_indirect_with(
     if first {
         tracing::warn!(
             stride,
-            ?args,
+            // Only the type word is meaningful for these argument
+            // signatures. Their unused union words are not draw arguments.
+            kinds = ?args.iter().map(|arg| arg[0]).collect::<Vec<_>>(),
+            rejection,
             max,
             address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),

@@ -47,7 +47,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use crate::host::{Host, HostList, SubmissionTail};
-use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -121,7 +120,7 @@ fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
         return None;
     }
     let mut d3d = [0u8; 8];
-    if !crate::host::read_title(object.wrapping_add(0x20) as *const u8, &mut d3d)
+    if !crate::host::read_title(object.checked_add(0x20)? as *const u8, &mut d3d)
         || usize::from_le_bytes(d3d) != resource as usize
     {
         return None;
@@ -171,10 +170,14 @@ pub(crate) fn mapped(
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];
-    let offset = if read.is_null() || !crate::host::read_title(read.cast(), &mut begin) {
+    let offset = if read.is_null() {
         0
-    } else {
+    } else if crate::host::read_title(read.cast(), &mut begin) {
         usize::from_le_bytes(begin)
+    } else {
+        // An unreadable explicit range is not a request at offset zero.
+        add(MAP_REFUSED, 1);
+        return None;
     };
     if offset != 0 {
         add(MAP_OFFSET, 1);
@@ -241,19 +244,16 @@ pub(crate) fn behind<'a>(
         return;
     };
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
-    // Behind the runs' lists each is in the layouts they leave it in
-    // (`crate::host` applied them as it took the lists): taken to where a
-    // copy reads it, where those do not hold that, and back.
+    // Behind the runs' lists each texture is in the layouts they leave
+    // it in. Bracket each source once, keeping first-seen order without
+    // a quadratic scan of the texture batch.
+    let mut sources = crate::host::FastSet::default();
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in &sources {
+    for (_, copy) in &kept {
+        if !sources.insert(Arc::as_ptr(copy) as usize) {
+            continue;
+        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);

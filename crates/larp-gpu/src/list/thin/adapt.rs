@@ -153,6 +153,8 @@ pub(super) struct Adapt {
     last: Option<Instant>,
     last_ms: Option<f64>,
     drawn: Option<u64>,
+    // An inconclusive retrial must not discard a proven configuration.
+    validated: Option<bool>,
 }
 
 impl Adapt {
@@ -164,6 +166,7 @@ impl Adapt {
             last: None,
             last_ms: None,
             drawn: None,
+            validated: None,
         }
     }
 
@@ -175,7 +178,13 @@ impl Adapt {
     /// A frame presented at `now`, with `drawn` draws counted so far. A
     /// verdict when a trial ends.
     pub(super) fn frame(&mut self, now: Instant, drawn: u64) -> Option<Verdict> {
-        let ms = self.last.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
+        // Callers can sample Instant before acquiring ADAPT. A delayed
+        // callback must not rewind the clock or corrupt the next interval.
+        if self.last.is_some_and(|last| now <= last) {
+            return None;
+        }
+        let began = self.last;
+        let ms = began.map(|l| now.duration_since(l).as_secs_f64() * 1000.0);
         let draws = self.drawn.map(|d| drawn.saturating_sub(d) as f64);
         let step = match (ms, self.last_ms) {
             (Some(a), Some(b)) => Some((a - b).abs()),
@@ -200,9 +209,14 @@ impl Adapt {
             }
             Phase::Trying { since, defer, window, waiting, pairs } => {
                 let into = now.saturating_duration_since(*since);
-                if let (Some(ms), Some(draws)) = (ms, draws)
-                    && into >= SETTLE
+                // Only score intervals which *started* after the transition.
+                // A long frame spanning the settle boundary is not a sample
+                // of the settled mode. Likewise do not charge its jitter to
+                // the following valid frame.
+                if let (Some(ms), Some(draws), Some(began)) = (ms, draws, began)
+                    && began.saturating_duration_since(*since) >= SETTLE
                 {
+                    let step = if window.frames == 0 { None } else { step };
                     window.add(ms, step, draws);
                 }
                 if into < WINDOW {
@@ -220,9 +234,15 @@ impl Adapt {
                 if pairs.len() < PAIRS {
                     return None;
                 }
-                let v = verdict(pairs);
+                let mut v = verdict(pairs);
+                let next = if v.pairs * 2 < PAIRS {
+                    v.defer = self.validated.unwrap_or(false);
+                    RETRY
+                } else {
+                    self.validated = Some(v.defer);
+                    HOLD
+                };
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
             }
@@ -326,6 +346,46 @@ mod tests {
         assert_eq!(world.len(), 1, "{world:?}");
         assert!(world[0].defer && world[0].pairs == PAIRS, "{world:?}");
         assert!(a.defer());
+    }
+
+    #[test]
+    fn nexus_adapt_ignores_out_of_order_and_duplicate_present_samples() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        a.frame(start, 0);
+        a.frame(start + Duration::from_millis(250), 6000);
+        a.frame(start + Duration::from_millis(100), 6000);
+        a.frame(start + Duration::from_millis(250), 6000);
+        a.frame(start + Duration::from_millis(275), 12000);
+        let Phase::Trying { window, .. } = &a.phase else { panic!("trial expected") };
+        assert_eq!(window.frames, 1);
+        assert_eq!(window.ms, 25.0);
+        assert_eq!(window.draws, 6000.0);
+        assert_eq!(window.steps_n, 0);
+    }
+
+    #[test]
+    fn nexus_inconclusive_retrial_preserves_validated_mode() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let first = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 25.0 } else { 40.0 }, 6000));
+        assert!(first[0].defer);
+        let later = run(&mut a, &mut at, &mut drawn, 74.0, |_, _| (20.0, 100));
+        assert!(!later.is_empty());
+        assert!(later.iter().all(|v| v.pairs == 0 && v.defer));
+    }
+
+    #[test]
+    fn nexus_settling_frame_and_cross_mode_jitter_do_not_contaminate_window() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        a.frame(start, 0);
+        a.frame(start + Duration::from_millis(300), 6000);
+        a.frame(start + Duration::from_millis(325), 12000);
+        let Phase::Trying { window, .. } = &a.phase else { panic!("trial expected") };
+        assert_eq!(window.frames, 1);
+        assert_eq!(window.steps_n, 0);
+        assert_eq!(window.ms, 25.0);
     }
 
     #[test]

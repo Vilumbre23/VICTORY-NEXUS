@@ -152,16 +152,95 @@ struct Through {
     )>,
 }
 
-/// The most levels times layers [`alias`] copies (a cube of nine levels).
-const ALIAS_PARTS: u32 = 54;
+/// The most subresources [`alias`] stages (nine mips, six layers, two planes).
+const ALIAS_PARTS: u32 = 108;
+
+fn alias_parts(a: [u32; 3], b: [u32; 3]) -> Option<u32> {
+    if a != b || a.contains(&0) {
+        return None;
+    }
+    let count = a[0].checked_mul(a[1])?.checked_mul(a[2])?;
+    (count <= ALIAS_PARTS).then_some(count)
+}
+
+// Equal pitches can hide different block/plane row layouts. Staging
+// between such formats would leave parts of the destination undefined.
+fn alias_row_layout_matches(a: &[u32], b: &[u32], sizes_a: &[u64], sizes_b: &[u64]) -> bool {
+    a.len() == sizes_a.len() && a == b && sizes_a == sizes_b
+        && a.iter().all(|&n| n != 0) && sizes_a.iter().all(|&n| n != 0)
+}
+
+#[test]
+fn nexus_alias_staging_rejects_incompatible_plane_rows() {
+    assert!(alias_row_layout_matches(&[4, 2], &[4, 2], &[64, 32], &[64, 32]));
+    assert!(!alias_row_layout_matches(&[4, 2], &[4, 1], &[64, 32], &[64, 32]));
+    assert!(!alias_row_layout_matches(&[4], &[4], &[64], &[32]));
+    assert!(!alias_row_layout_matches(&[0], &[0], &[64], &[64]));
+}
 
 // SAFETY: a device-local buffer only lists record copies with.
 unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+/// Plans belong to a source/destination pair, not just the placed view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AliasKey {
+    placed: usize,
+    source: usize,
+}
+
+// Most resource releases have no alias plan at all. Index both endpoints
+// so ordinary texture/buffer destruction does not scan the entire cache.
+struct AliasPlans<T> {
+    plans: HashMap<AliasKey, T>,
+    endpoints: HashMap<usize, Vec<AliasKey>>,
+}
+
+impl<T> AliasPlans<T> {
+    fn new() -> Self {
+        Self { plans: HashMap::new(), endpoints: HashMap::new() }
+    }
+
+    fn get(&self, key: &AliasKey) -> Option<&T> {
+        self.plans.get(key)
+    }
+
+    fn insert(&mut self, key: AliasKey, plan: T) {
+        // Called with the cache lock held, only after a miss.
+        debug_assert!(!self.plans.contains_key(&key));
+        self.plans.insert(key, plan);
+        self.endpoints.entry(key.placed).or_default().push(key);
+        if key.source != key.placed {
+            self.endpoints.entry(key.source).or_default().push(key);
+        }
+    }
+
+    fn remove_resource(&mut self, resource: usize) -> Vec<T> {
+        let Some(keys) = self.endpoints.remove(&resource) else { return Vec::new() };
+        let mut retired = Vec::with_capacity(keys.len());
+        for key in keys {
+            let other = if key.placed == resource { key.source } else { key.placed };
+            if other != resource {
+                let empty = if let Some(keys) = self.endpoints.get_mut(&other) {
+                    keys.retain(|&k| k != key);
+                    keys.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.endpoints.remove(&other);
+                }
+            }
+            if let Some(plan) = self.plans.remove(&key) {
+                retired.push(plan);
+            }
+        }
+        retired
+    }
+}
+
+static THROUGH: Mutex<Option<AliasPlans<Arc<AliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -176,22 +255,29 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None)
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    if placed == source || to_copy.texture == from_copy.texture {
+        return true;
+    }
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
+    let key = AliasKey { placed: placed as usize, source: source as usize };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        let map = map.get_or_insert_with(AliasPlans::new);
+        match map.get(&key) {
             Some(plan) => plan.clone(),
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                // CopyResource also requires the same subresource topology.
+                if alias_direct_enabled() && from_copy.shape() == to_copy.shape()
+                    && direct_copy_compatible(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
@@ -202,24 +288,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
                     let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(key, plan.clone());
                     plan
                 } else {
-                    // Levels times layers (a volume's slices are one part).
-                    let count = |d: &D3D12_RESOURCE_DESC| {
-                        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                            1
-                        } else {
-                            u32::from(d.DepthOrArraySize)
-                        };
-                        u32::from(d.MipLevels) * layers
+                    // A D3D12 subresource index includes the plane after
+                    // mip and array slice. A depth/stencil alias must not
+                    // silently copy only the first plane.
+                    let Some(parts) = alias_parts(from_copy.shape(), to_copy.shape()) else {
+                        return false;
                     };
-                    let parts = count(&of_from);
-                    if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                    // Buffer footprints are not a valid staging path for
+                    // multisampled textures.
+                    if of_from.SampleDesc.Count != 1 || of_to.SampleDesc.Count != 1 {
                         return false;
                     }
                     let mut rows = [(); 2]
                         .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                    let mut row_counts = [(); 2].map(|()| vec![0u32; parts as usize]);
+                    let mut row_sizes = [(); 2].map(|()| vec![0u64; parts as usize]);
                     let mut bytes = [0u64; 2];
                     // SAFETY: plain queries; the out pointers are ours and
                     // hold `parts` layouts each.
@@ -230,8 +316,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             parts,
                             0,
                             Some(rows[0].as_mut_ptr()),
-                            None,
-                            None,
+                            Some(row_counts[0].as_mut_ptr()),
+                            Some(row_sizes[0].as_mut_ptr()),
                             Some(&mut bytes[0]),
                         );
                         host.device.GetCopyableFootprints(
@@ -240,8 +326,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             parts,
                             0,
                             Some(rows[1].as_mut_ptr()),
-                            None,
-                            None,
+                            Some(row_counts[1].as_mut_ptr()),
+                            Some(row_sizes[1].as_mut_ptr()),
                             Some(&mut bytes[1]),
                         );
                     }
@@ -251,7 +337,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                                 == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                     });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1]
+                        || !alike || !alias_row_layout_matches(&row_counts[0], &row_counts[1], &row_sizes[0], &row_sizes[1]) {
                         return false;
                     }
                     let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -278,24 +365,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
                     }));
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(key, plan.clone());
                     plan
                 }
             }
         }
     };
-    let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    // A read of the source by one alias must not consume a pending
+    // update of another alias. Track the write generation per destination.
+    // Keep the existing state tracking before deciding whether to copy.
+    let (written, version) = list.uses_versioned::<true>(source, &from_copy, COPY_SOURCE);
+    let dest_version = list.alias_write_version(&to_copy);
+    // Use the actual retained host source, not just the title object's
+    // address: a re-created copy can have a different identity.
+    let source_id = Arc::as_ptr(&from_copy) as usize;
+    let placed_id = Arc::as_ptr(&to_copy) as usize;
+    let first = list.alias_copy_needed(placed as usize, placed_id, source_id, version, dest_version);
     if !first && !written {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
+    let (_, copied_version) = list.uses_versioned::<true>(placed, &to_copy, COPY_DEST);
+    list.alias_copy_recorded(placed_id, source_id, version, copied_version);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -366,10 +456,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                if first { "the list's first read of the view or a changed alias source" } else { "the source was used another way since the last copy" }
             ),
         );
     }
+    // The staged path must honor the same pending texture transitions
+    // as the direct path before issuing either of its copies.
+    list.flush_pending_barriers();
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -466,10 +559,14 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
+    // Drop retired plans outside the cache lock; releasing their GPU
+    // buffers may enter the driver. A released source invalidates its
+    // plans even while the destination is still alive.
+    let retired = {
+        let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        through.as_mut().map_or_else(Vec::new, |plans| plans.remove_resource(resource))
+    };
+    drop(retired);
 }
 
 /// Diagnostics, since the last line and since the start: uses of a texture
@@ -546,17 +643,51 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Full padded byte span used by the CPU detiler, not just the bytes
+/// reported by GetCopyableFootprints (which may omit final row padding).
+pub(crate) fn padded_footprint_end(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<u64> {
+    let pitch = u64::from(f.Footprint.RowPitch);
+    let depth = u64::from(f.Footprint.Depth);
+    if pitch == 0 || rows == 0 || depth == 0 {
+        return None;
+    }
+    let end = f.Offset.checked_add(pitch.checked_mul(u64::from(rows))?.checked_mul(depth)?)?;
+    (end <= isize::MAX as u64).then_some(end)
+}
+
+#[test]
+fn nexus_padded_footprint_accounts_for_last_row_and_overflow() {
+    let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    f.Offset = 512;
+    f.Footprint.RowPitch = 256;
+    f.Footprint.Depth = 2;
+    assert_eq!(padded_footprint_end(&f, 3), Some(2048));
+    assert_eq!(padded_footprint_end(&f, 0), None);
+    f.Offset = u64::MAX - 64;
+    assert_eq!(padded_footprint_end(&f, 3), None);
+    f.Offset = 0;
+    f.Footprint.RowPitch = u32::MAX;
+    f.Footprint.Depth = u32::MAX;
+    assert_eq!(padded_footprint_end(&f, u32::MAX), None);
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, allocated: u64, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if data.is_null() || allocated > isize::MAX as u64 || parts.iter().any(|p| {
+        padded_footprint_end(&p.footprint, p.rows).is_none_or(|end| end > allocated)
+    }) {
+        once!(allocated, "texture: invalid padded upload footprint");
+        return false;
+    }
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        // SAFETY: all padded spans were checked against the allocation.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
@@ -568,10 +699,24 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
+fn checked_texture_end(start: usize, len: usize) -> Option<usize> {
+    if len != 0 && start == 0 { return None; }
+    start.checked_add(len)
+}
+
+#[test]
+fn nexus_texture_probe_rejects_null_and_wrapped_ranges() {
+    assert_eq!(checked_texture_end(0, 0), Some(0));
+    assert_eq!(checked_texture_end(0, 1), None);
+    assert_eq!(checked_texture_end(4096, 8192), Some(12288));
+    assert_eq!(checked_texture_end(usize::MAX - 3, 4), None);
+}
+
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
+    if checked_texture_end(at as usize, len).is_none() { return false; }
     let (there, of) = readable(at as usize, len, true);
     there == of
 }
@@ -644,7 +789,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         return 0;
     }
     let start = at as usize;
-    let end = start.saturating_add(len);
+    let Some(end) = checked_texture_end(start, len) else { return 0; };
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
@@ -657,7 +802,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // 90-160 ms a frame.
     const BLOCK: usize = 64 << 10;
     const KERNEL_PAGE: usize = 4096;
-    let last_byte = start.saturating_add(len - 1);
+    let last_byte = end - 1;
     let (first, last) = (start / BLOCK, last_byte / BLOCK);
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
@@ -692,4 +837,41 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod nexus_alias_tests {
+    use super::*;
+
+    #[test]
+    fn nexus_alias_planes_require_matching_subresource_grids() {
+        assert_eq!(alias_parts([9, 6, 2], [9, 6, 2]), Some(108));
+        assert_eq!(alias_parts([4, 3, 1], [3, 4, 1]), None);
+        assert_eq!(alias_parts([4, 3, 2], [4, 3, 1]), None);
+        assert_eq!(alias_parts([0, 1, 1], [0, 1, 1]), None);
+        assert_eq!(alias_parts([u32::MAX, 2, 2], [u32::MAX, 2, 2]), None);
+    }
+
+    #[test]
+    fn alias_plans_distinguish_sources_and_invalidate_both_ends() {
+        let a = AliasKey { placed: 1, source: 2 };
+        let b = AliasKey { placed: 1, source: 3 };
+        let mut plans = AliasPlans::new();
+        plans.insert(a, 2);
+        plans.insert(b, 3);
+        assert_eq!(plans.get(&a), Some(&2));
+        assert_eq!(plans.get(&b), Some(&3));
+        assert!(plans.remove_resource(999).is_empty());
+        assert_eq!(plans.remove_resource(2), [2]);
+        assert!(plans.get(&a).is_none());
+        assert!(plans.get(&b).is_some());
+        assert_eq!(plans.remove_resource(1), [3]);
+        assert!(plans.plans.is_empty());
+        assert!(plans.endpoints.is_empty());
+        plans.insert(a, 4);
+        plans.insert(b, 5);
+        assert_eq!(plans.remove_resource(1), [4, 5]);
+        assert!(plans.plans.is_empty());
+        assert!(plans.endpoints.is_empty());
+    }
 }

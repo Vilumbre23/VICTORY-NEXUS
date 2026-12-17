@@ -1623,7 +1623,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+            (address >= start && address.checked_add(u64::from(size)).is_some_and(|last| last <= end) && (address - start).is_multiple_of(16))
                 .then(|| ((address - start) / 16) as u32)
         };
         // (The end is stored last: with it, the start is there.)
@@ -1664,16 +1664,22 @@ impl HostHeap {
             return None;
         };
         *tried = true;
-        let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let host = host()?;
+        let len = crate::byteviews::raw_prefix(&host.device, len.min(larp_shader::emit::CONSTANTS_REACH));
+        let Some(end) = from.checked_add(len) else { return None };
+        if !self.raw_at(self.dynamic_base, &buffer, 0, len) {
+            // Do not advertise a null heap view as a valid constant source.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
         range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        range[1].store(end, Release);
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -2193,9 +2199,25 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        // SAFETY: a live resource.
+        let resource = unsafe { buffer.GetDesc() };
+        if resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_at(index);
+            return false;
+        }
+        self.raw_at_width(index, buffer, offset, len, resource.Width)
+    }
+
+    /// For callers already holding the actual width of a known host buffer.
+    pub(crate) fn raw_at_width(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, width: u64) -> bool {
+        let Some(host) = host() else { return false };
+        let Some(elements) = raw_root_elements(offset, len, width) else {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_at(index);
+            return false;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -2209,11 +2231,16 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index));
+        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, width, self.write_cpu(index)) {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_at(index);
+            return false;
+        }
         self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         self.keep_shown(index, buffer);
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2443,9 +2470,19 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    // Callers provide the immutable metadata of their known Shadow buffer.
+    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, shape: (u64, D3D12_RESOURCE_FLAGS)) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        if !shape.1.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            null_buffer(buffer_null::NOT_WRITABLE);
+            self.null_raw_uav_at(index);
+            return;
+        }
+        let Some(elements) = raw_root_elements(offset, len, shape.0) else {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -3166,6 +3203,16 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+// Preserve legitimate console views that extend into padding, but never
+// publish a wrapped address or length to the shadow/refresh tracker.
+fn checked_view_range(base: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    if element == 0 { return None; }
+    let address = base.checked_add(first.checked_mul(element)?)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    address.checked_add(bytes)?;
+    Some((address, bytes))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -3192,10 +3239,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -3289,10 +3333,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -3347,11 +3388,14 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     }
     let start = first.checked_mul(u64::from(element))?.checked_add(offset)?;
     let bytes = u64::from(count) * u64::from(element);
+    // Even a representable start and dword count may describe a span
+    // whose exclusive end wraps u64. Reject it before rebasing the view.
+    start.checked_add(bytes)?;
     if !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
         return None;
     }
     let shift = start % 16;
-    let dwords = if bytes == 0 { 0 } else { u32::try_from((shift + bytes) / 4).ok()? };
+    let dwords = if bytes == 0 { 0 } else { u32::try_from(shift.checked_add(bytes)? / 4).ok()? };
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
@@ -3631,6 +3675,15 @@ pub(super) fn shifts_line(frames: f64) {
     );
 }
 
+// Raw root-view emulation must not round an empty range up to one dword,
+// silently round a misaligned start down, or describe bytes outside its buffer.
+pub(crate) fn raw_root_elements(offset: u64, len: u64, width: u64) -> Option<u32> {
+    if !offset.is_multiple_of(16) || len < 4 || offset.checked_add(len)? > width {
+        return None;
+    }
+    u32::try_from(len / 4).ok()
+}
+
 /// Whether the host accepts a buffer view with these fields of a buffer of
 /// `width` bytes. It removes the device for one it does not (view creation
 /// returns nothing), and the console is laxer: the title's heap holds
@@ -3902,6 +3955,18 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
+// The fed heap may cover multiple neighboring title allocations. Its
+// containment test alone is not proof that a view stays in its own buffer.
+fn fed_view_span(base: u64, width: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    if element == 0 || count == 0 { return None; }
+    let offset = first.checked_mul(element)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    if offset.checked_add(bytes)? > width { return None; }
+    let read = base.checked_add(offset)?;
+    read.checked_add(bytes)?;
+    Some((read, bytes))
+}
+
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
@@ -3916,8 +3981,8 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    let (read, bytes) = fed_view_span(base, width, b.FirstElement, b.NumElements, element)
+        .ok_or(NotFed::Outside)?;
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
@@ -3944,13 +4009,22 @@ fn buffer_srv_on(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32, u8)> {
     use buffer_null as w;
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return None;
+    };
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
+    if structured.NumElements == 0 {
+        // The console's empty descriptor is a deliberate null. Do not
+        // create element-grid aliases or ask the driver to refuse it.
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let element = match () {
         () if title_raw => 4,
@@ -4016,7 +4090,11 @@ fn buffer_srv_on(
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = buffer.FirstElement.checked_add(start / element) else {
+            null_buffer(w::PAST_END);
+            return None;
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -4054,7 +4132,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, width, at) {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4089,6 +4173,11 @@ fn buffer_uav_inner(
     force_raw: bool,
 ) -> MakeResult<MadeView> {
     use buffer_null as w;
+    // SAFETY: this path accepts only buffer UAV descriptions.
+    if unsafe { desc.Anonymous.Buffer }.NumElements == 0 {
+        null_buffer(w::NO_ELEMENTS);
+        return Ok(None);
+    }
     let Some(shadow) = crate::shadow::try_found(address, len)? else {
         null_buffer(w::NO_COPY);
         return Ok(None);
@@ -4115,7 +4204,10 @@ fn buffer_uav_inner(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return Ok(None);
+    };
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     let untyped = match () {
@@ -4138,7 +4230,11 @@ fn buffer_uav_inner(
             null_buffer(w::OFF_ELEMENT);
             return Ok(None);
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = buffer.FirstElement.checked_add(offset / element) else {
+            null_buffer(w::PAST_END);
+            return Ok(None);
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
@@ -5538,6 +5634,46 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    #[test]
+    fn nexus_srv_uav_refresh_range_rejects_wrap_but_keeps_valid_padding() {
+        assert_eq!(checked_view_range(4096, 3, 2, 12), Some((4132, 24)));
+        assert_eq!(checked_view_range(4096, 3, 0, 12), Some((4132, 0)));
+        assert!(checked_view_range(u64::MAX - 3, 0, 1, 4).is_none());
+        assert!(checked_view_range(4096, u64::MAX, 1, 12).is_none());
+        assert!(checked_view_range(4096, 0, 1, 0).is_none());
+    }
+
+    #[test]
+    fn nexus_fed_view_respects_title_allocation_even_inside_larger_heap() {
+        assert_eq!(fed_view_span(0x1000, 64, 4, 12, 4), Some((0x1010, 48)));
+        assert!(fed_view_span(0x1000, 64, 4, 13, 4).is_none());
+        assert!(fed_view_span(0x1000, 64, u64::MAX, 1, 4).is_none());
+        assert!(fed_view_span(u64::MAX - 3, 64, 0, 1, 4).is_none());
+        assert!(fed_view_span(0x1000, 64, 0, 0, 4).is_none());
+    }
+
+    #[test]
+    fn nexus_raw_root_views_do_not_expand_or_wrap_ranges() {
+        assert_eq!(raw_root_elements(16, 16, 32), Some(4));
+        assert_eq!(raw_root_elements(16, 7, 23), Some(1));
+        assert_eq!(raw_root_elements(16, 17, 32), None);
+        assert_eq!(raw_root_elements(4, 16, 32), None);
+        assert_eq!(raw_root_elements(0, 0, 32), None);
+        assert_eq!(raw_root_elements(0, 3, 32), None);
+        assert_eq!(raw_root_elements(u64::MAX - 15, 16, u64::MAX), None);
+        assert_eq!(raw_root_elements(0, (u64::from(u32::MAX) + 1) * 4, u64::MAX), None);
+    }
+
+    #[test]
+    fn nexus_raw_window_checks_overflow_and_preserves_empty_views() {
+        assert_eq!(raw_window(12, 1, 2, 12), Some((4, 8, 8)));
+        assert_eq!(raw_window(12, 1, 0, 12), Some((4, 0, 8)));
+        assert!(raw_window(u64::MAX, 1, 1, 4).is_none());
+        assert!(raw_window(0, u64::MAX, 1, 12).is_none());
+        assert!(raw_window(u64::MAX - 3, 0, 1, 4).is_none());
+        assert!(raw_window(12, 0, u32::MAX, u32::MAX - 3).is_none());
     }
 
     #[test]

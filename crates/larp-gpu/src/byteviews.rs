@@ -101,32 +101,71 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+// The legacy runtime can remove the device for a view near or beyond 4 GiB.
+// Use the last measured working boundary until byte-offset views are available.
+const LEGACY_SAFE_END: u64 = 0xFFFF_FFC0;
+
+fn byte_range(first: u64, count: u32, element: u64, width: u64) -> Option<(u64, u64)> {
+    if count == 0 || element == 0 {
+        return None;
+    }
+    let offset = first.checked_mul(element)?;
+    let size = u64::from(count).checked_mul(element)?;
+    (offset.checked_add(size)? <= width).then_some((offset, size))
+}
+
+/// The largest safe prefix of a buffer that a single raw SRV can expose.
+pub(crate) fn raw_prefix(device: &ID3D12Device, width: u64) -> u64 {
+    let limit = if by_offset(device).is_some() { u64::from(u32::MAX) * 4 } else { LEGACY_SAFE_END };
+    width.min(limit) & !3
+}
+
+fn legacy_range_ok(offset: u64, size: u64) -> bool {
+    offset.checked_add(size).is_some_and(|end| end <= LEGACY_SAFE_END)
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses leaves the slot unchanged; false tells the caller not to publish it.
+/// `buffer_width` is the actual width of this known host buffer, not the
+/// title allocation's width. Reuse cached host metadata rather than asking
+/// the driver a second time for every descriptor.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
+    buffer_width: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
-    let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
-        // SAFETY: a live buffer and a slot of a heap of ours.
+) -> bool {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return false;
+    }
+    // SAFETY: the dimension of the union was checked. The caller has
+    // already established that this is a buffer and knows its host width.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let Some((offset, size)) = byte_range(view.FirstElement, view.NumElements, element, buffer_width) else {
+        return false;
+    };
+    let Some(by_offset) = by_offset(device) else {
+        if !legacy_range_ok(offset, size) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(offset, size, "legacy buffer SRV exceeds safe byte range"));
+            return false;
+        }
+        // SAFETY: a live buffer, a validated range, and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return true;
     };
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
     let by_bytes = Desc {
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
+        offset,
+        size,
         stride: view.StructureByteStride,
         flags: view.Flags,
     };
@@ -148,5 +187,30 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+    made.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srv_byte_ranges_reject_empty_overflow_and_past_end() {
+        assert_eq!(byte_range(4, 8, 4, 48), Some((16, 32)));
+        assert_eq!(byte_range(4, 8, 4, 47), None);
+        assert_eq!(byte_range(0, 0, 4, 48), None);
+        assert_eq!(byte_range(0, 1, 0, 48), None);
+        assert_eq!(byte_range(u64::MAX, 1, 4, u64::MAX), None);
+        assert_eq!(byte_range(u64::MAX - 3, 4, 1, u64::MAX), None);
+        assert_eq!(byte_range(1 << 30, 4, 4, (1 << 32) + 16), Some((1 << 32, 16)));
+    }
+
+    #[test]
+    fn legacy_srv_end_does_not_cross_measured_safe_boundary() {
+        assert!(legacy_range_ok(LEGACY_SAFE_END - 16, 16));
+        assert!(!legacy_range_ok(LEGACY_SAFE_END - 16, 32));
+        assert!(!legacy_range_ok(1 << 32, 16));
+        assert!(!legacy_range_ok(u64::MAX, 4));
     }
 }

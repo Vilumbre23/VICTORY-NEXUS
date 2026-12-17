@@ -1,0 +1,70 @@
+name: NEXUS R4 Windows regression
+
+on:
+  push:
+    branches: [r4-memory-performance]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-r4-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check PowerShell syntax
+        shell: powershell
+        run: |
+          foreach ($file in @('scripts/nexus-r4.ps1', 'scripts/nexus-revived-profile.ps1', 'scripts/build-release.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              $errors | Format-List | Out-String | Write-Host
+              throw "PowerShell syntax errors in $file"
+            }
+          }
+      - name: Verify pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile and test GPU regressions
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ci-logs -Force | Out-Null
+          $ErrorActionPreference = 'Continue'
+          cargo test --release --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc nexus_ -- --test-threads=1 2>&1 | Tee-Object -FilePath ci-logs/gpu.txt
+          $code = $LASTEXITCODE
+          exit $code
+      - name: Compile and test HLE regressions
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --release --locked -p larp-hle --lib --target x86_64-pc-windows-msvc nexus_ -- --test-threads=1 2>&1 | Tee-Object -FilePath ci-logs/hle.txt
+          $code = $LASTEXITCODE
+          exit $code
+      - name: Retain diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-r4-regression-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 7

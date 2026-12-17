@@ -114,7 +114,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             InterlockedMax(budget[8], given.x, was);
         }
-        eff_count = 0;
+        // The flag is uniform for the entire dispatch. No scratch records
+        // or work-budget updates are required in diagnostic-only mode.
+        return;
     }
     // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
     // rectangle-list indirect argument expansion (3 vertices/rect -> 6
@@ -126,9 +128,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (id.x < eff_count) {
             uint stride_words = stride / 4u;
             uint src_at = (args_offset / 4u) + id.x * stride_words;
-            uint vcount = (src_args[src_at] / 3u) * 6u;
+            uint rect_count = src_args[src_at] / 3u;
+            uint rect_start = src_args[src_at + 2u] / 3u;
+            // Neither multiplication nor the final vertex range may wrap.
+            // A malformed record is empty, rather than fetching unrelated
+            // vertices or launching billions of unintended invocations.
+            uint max_rects = 0xffffffffu / 6u;
+            bool valid = rect_start <= max_rects && rect_count <= max_rects - min(rect_start, max_rects);
+            uint vcount = valid ? rect_count * 6u : 0u;
             uint icount = src_args[src_at + 1u];
-            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            uint svert = valid ? rect_start * 6u : 0u;
             if ((has_count & 32u) != 0) {
                 uint dst_at = id.x * 4u;
                 dst_args[dst_at] = vcount;
@@ -480,6 +489,32 @@ pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
     src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
 }
 
+// Validate the resolved host buffer, not only the title's alias range.
+fn checked_gpu_span(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    at.checked_add(bytes)?;
+    Some(at)
+}
+
+// Preserve 64-bit host ranges while passing a 32-bit byte offset to HLSL.
+// Validate the entire read before binding a root SRV (which has no bounds).
+fn checked_srv_span(base: u64, width: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
+    if !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
+        return None;
+    }
+    let address = checked_gpu_span(base, width, offset, bytes)?;
+    if offset.checked_add(bytes)? <= u64::from(u32::MAX) {
+        Some((base, offset as u32))
+    } else if bytes <= u64::from(u32::MAX) {
+        Some((address, 0))
+    } else {
+        None
+    }
+}
+
 /// Shared by ordinary indirect execution and the scratch passes.
 fn record_bytes(
     (kind, stride, records): (u32, u32, u32),
@@ -518,7 +553,7 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     fn address(self, len: u64) -> Option<u64> {
-        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+        if self.base == 0 || !self.base.is_multiple_of(4) || self.offset.checked_add(len)? > self.width {
             return None;
         }
         let at = self.base.checked_add(self.offset)?;
@@ -849,12 +884,11 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
-    let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+    let (base, width) = unsafe { (src.GetGPUVirtualAddress(), src.GetDesc().Width) };
+    let Some((src_gpu, args_offset)) = checked_srv_span(base, width, src_offset, bytes) else {
+        return false;
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if budget == 0 || !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -934,38 +968,32 @@ fn record_clamp_at(
         return false;
     };
     // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let (src_base, src_width, dst_base, dst_width) = unsafe {
+        (src.GetGPUVirtualAddress(), src.GetDesc().Width, dst.GetGPUVirtualAddress(), dst.GetDesc().Width)
+    };
+    let dst_bytes = if how & IN_PARTS != 0 {
+        if records != 1 { return false; }
+        SPLIT_BYTES
+    } else if how & RECT_EXPAND_INDEXED != 0 {
+        u64::from(records) * 16
+    } else {
+        bytes
+    };
+    let Some((src_gpu, args_offset)) = checked_srv_span(src_base, src_width, src_offset, bytes) else {
+        return false;
+    };
+    let Some(dst_gpu) = checked_gpu_span(dst_base, dst_width, dst_at, dst_bytes) else { return false; };
+    if !dst_gpu.is_multiple_of(4) || budget == 0 || !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
+            let (base, width) = unsafe { (buf.GetGPUVirtualAddress(), buf.GetDesc().Width) };
+            let Some((gpu, offset)) = checked_srv_span(base, width, off, 4) else {
                 return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
+            };
+            (gpu, 1u32, offset)
         }
         None => (src_gpu, 0u32, 0u32),
     };
@@ -1050,6 +1078,15 @@ mod guarded_tests {
     }
 
     #[test]
+    fn nexus_indirect_rejects_misaligned_argument_and_counter_base() {
+        let args = Buffer { base: 0x1000, width: 64, offset: 0 };
+        let count = Buffer { base: 0x2000, width: 4, offset: 0 };
+        assert!(records((2, 12, 1), args, Some(count)).is_some());
+        assert!(records((2, 12, 1), Buffer { base: 0x1002, ..args }, None).is_none());
+        assert!(records((2, 12, 1), args, Some(Buffer { base: 0x2002, ..count })).is_none());
+    }
+
+    #[test]
     fn indirect_records_check_both_ends_and_preserve_64_bit_ranges() {
         let args = Buffer { base: 4096, width: u64::MAX, offset: 0 };
         let spec = (1, 24, 2);
@@ -1097,6 +1134,29 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_indirect_srv_span_rebases_without_losing_bounds() {
+        let high = 1u64 << 32;
+        assert_eq!(checked_srv_span(0x1000, 128, 116, 12), Some((0x1000, 116)));
+        assert_eq!(checked_srv_span(0x1000, high + 12, high, 12), Some((0x1000 + high, 0)));
+        assert_eq!(checked_srv_span(0x1000, high + 8, high - 4, 12), Some((0x1000 + high - 4, 0)));
+        assert!(checked_srv_span(0x1000, 128, 120, 12).is_none());
+        assert!(checked_srv_span(0, 128, 0, 12).is_none());
+        assert!(checked_srv_span(0x1001, 128, 0, 12).is_none());
+        assert!(checked_srv_span(0x1000, 128, 2, 12).is_none());
+        assert!(checked_srv_span(u64::MAX - 3, 128, 4, 12).is_none());
+        assert!(checked_srv_span(0x1000, u64::MAX, 0, high).is_none());
+    }
+
+    #[test]
+    fn nexus_indirect_host_span_rejects_overflow_and_out_of_bounds() {
+        assert_eq!(checked_gpu_span(0x1000, 128, 116, 12), Some(0x1074));
+        assert!(checked_gpu_span(0x1000, 128, 120, 12).is_none());
+        assert!(checked_gpu_span(0, 128, 0, 12).is_none());
+        assert!(checked_gpu_span(u64::MAX - 3, 128, 4, 12).is_none());
+        assert!(checked_gpu_span(0x1000, u64::MAX, u64::MAX - 3, 12).is_none());
+    }
 
     #[test]
     fn both_final_gathers_split_through_native_5k2k() {
@@ -1432,6 +1492,22 @@ mod tests {
         assert_eq!(expand_rect_vertices(9), 18);
         assert_eq!(expand_rect_vertices(300), 600);
         assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn rect_expansion_shader_checks_both_count_and_start() {
+        // The HLSL uses a rectangle-unit bound before multiplying.
+        let max = u32::MAX / 6;
+        let valid = |count: u32, start: u32| {
+            let (count, start) = (count / 3, start / 3);
+            start <= max && count <= max - start.min(max)
+        };
+        assert!(valid(300, 60));
+        assert!(valid(max * 3, 0));
+        assert!(!valid(max * 3 + 3, 0));
+        assert!(!valid(3, max * 3));
+        assert!(!valid(0, u32::MAX));
+        assert!(SOURCE.contains("rect_count <= max_rects - min(rect_start, max_rects)"));
     }
 
     #[test]

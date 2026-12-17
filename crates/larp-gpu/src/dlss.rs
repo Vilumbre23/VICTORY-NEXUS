@@ -1178,6 +1178,12 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS && std::env::var_os("LARP_NEXUS_PREWARM_SHARPEN").is_some_and(|v| v == "1") {
+        crate::sharpen::prewarm_context(ctx.flags & FFX_HDR != 0);
+    }
+    if upscaler == DLSS && std::env::var_os("LARP_NEXUS_PREWARM_DLSS").is_some_and(|v| v == "1") {
+        prewarm_context_sr(&ctx);
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1441,6 +1447,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
+        create_ms = started.elapsed().as_secs_f64() * 1000.0,
         "DLSS: feature made"
     );
     Some(Feature {
@@ -1491,6 +1498,83 @@ fn feature_request(
     }
 }
 
+// Only speculate when the selected active size agrees with the context's
+// exact maximum and exposure mode. A context with dynamic-size ambiguity
+// takes the normal first-dispatch path, as does any incompatible request.
+fn context_sr_request(console: Console, maximum: [u32; 2], output: [u32; 2],
+    scale: f32, auto_exposure: bool) -> Option<FeatureRequest> {
+    if !auto_exposure || !scale.is_finite() || !(0.33..1.0).contains(&scale)
+        || maximum.contains(&0) || output.contains(&0)
+        || output.iter().any(|&n| n > 16384)
+    {
+        return None;
+    }
+    let (w, h) = scaled_size(output[0] as i32, output[1] as i32, scale, DLSS);
+    let render = [w as u32, h as u32];
+    if render != maximum {
+        return None;
+    }
+    Some(feature_request(console, None, maximum, render, output, true))
+}
+
+// Opt-in trial. No title resource is referenced by this initialization
+// list. Publish only after its fence has completed; never expose a feature
+// whose initialization is still pending on the GPU.
+fn prewarm_context_sr(ctx: &Context) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE,
+        ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList,
+    };
+    let Some(request) = context_sr_request(crate::console::current(), ctx.max_render,
+        ctx.max_upscale, f32::from_bits(selection() as u32), ctx.flags & FFX_AUTO_EXPOSURE != 0)
+    else { return };
+    if !crate::pipeline::avail_memory_headroom().is_some_and(|(c, p)| c.min(p) >= (3u64 << 30))
+        || !crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+    {
+        return;
+    }
+    let (Some(host), Some(ngx)) = (crate::host::host(), NGX.get()) else { return };
+    let started = Instant::now();
+    // SAFETY: private allocator/list/fence on the same device as NGX.
+    let objects = unsafe {
+        (|| -> windows::core::Result<_> {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((allocator, list, fence))
+        })()
+    };
+    let Ok((_allocator, list, fence)) = objects else { return };
+    let feature = {
+        let _held = lock();
+        make_feature(ngx, ctx, list.as_raw(), request).map(Arc::new)
+    };
+    let Some(feature) = feature else { return };
+    // SAFETY: the private list has not yet been submitted.
+    if unsafe { list.Close() }.is_err() {
+        return;
+    }
+    if let Err(error) = host.run_own(&list, &fence, 1) {
+        // Execute may have succeeded before Signal failed. Never free
+        // the feature or allocator with an untracked submission.
+        crate::host::fail(format_args!("DLSS context prewarm submission failed ({error})"));
+    }
+    let submitted = Instant::now();
+    loop {
+        // SAFETY: a live fence belonging exclusively to this list.
+        let value = unsafe { fence.GetCompletedValue() };
+        if value == u64::MAX || submitted.elapsed() >= Duration::from_secs(30) {
+            crate::host::fail(format_args!("DLSS context prewarm fence failed or timed out"));
+        }
+        if value >= 1 { break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).install_standby(&Some(feature));
+    tracing::info!(ms = started.elapsed().as_secs_f64() * 1000.0,
+        "NEXUS DLSS: SR feature initialized and fenced at context creation");
+}
+
 struct FeatureSlot<T = Feature> {
     feature: Option<Arc<T>>,
     /// A refused creation is only retried with a different request.
@@ -1533,8 +1617,7 @@ fn ensure_feature(
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
+    let old = slot.publish_creation(request, &feature);
     // Dropping the last share calls NGX and takes its lock.
     drop(slot);
     drop(old);
@@ -1654,6 +1737,14 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
 // Only the feature changes on success. A prior refusal belongs to the
 // real SR request and must survive either outcome of this speculative one.
 impl<T> FeatureSlot<T> {
+    // A failed resize/mode creation must not evict a working feature.
+    // It is still only returned when the normal compatibility check
+    // accepts it; no evaluation with the failed request's dimensions.
+    fn publish_creation(&mut self, request: FeatureRequest, feature: &Option<Arc<T>>) -> Option<Arc<T>> {
+        self.refused = feature.is_none().then_some(request);
+        feature.as_ref().and_then(|ready| self.feature.replace(Arc::clone(ready)))
+    }
+
     fn install_standby(&mut self, standby: &Option<Arc<T>>) {
         debug_assert!(self.feature.is_none());
         self.feature.clone_from(standby);
@@ -1668,7 +1759,10 @@ fn evaluate_with_history(
     reset: bool,
     evaluate: impl FnOnce(bool) -> u32,
 ) -> Result<bool, u32> {
-    let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
+    let previous = last_evaluated.load(Relaxed);
+    // Zero means there has never been a successful evaluation, not that
+    // dispatch zero established temporal history. Reset the first frame.
+    let reset = reset || previous == 0 || previous.checked_add(1) != Some(dispatch);
     let result = evaluate(reset);
     if succeeded(result) {
         last_evaluated.store(dispatch, Relaxed);
@@ -2027,8 +2121,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
-        let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
-        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
+        let sharpen_src = crate::sharpen::prepare_dlss_target(list, out, hdr);
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _, _)| {
             list.keep(r);
             r.as_raw()
         });
@@ -2144,8 +2238,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: first frame evaluated"
                 );
             }
-            if let Some((src, strength, mode)) = sharpen_src {
-                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            if let Some((src, strength, mode, slot)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode, slot);
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -2261,7 +2355,7 @@ mod tests {
         // The caller supplies the title reset or a change of mode. A gap
         // in this feature's dispatch numbers can also force a reset.
         for (feature, dispatch, requested, expected) in [
-            (&sr, 1, false, false),
+            (&sr, 1, false, true),
             (&sr, 2, false, false),
             (&sr, 4, false, true),
             (&sr, 5, false, false),
@@ -2277,6 +2371,20 @@ mod tests {
             });
             assert_eq!(published, Ok(expected), "generation dispatch {dispatch}");
         }
+    }
+
+    #[test]
+    fn nexus_first_dlss_evaluation_always_resets_uninitialized_history() {
+        let history = super::AtomicU64::new(0);
+        assert_eq!(super::evaluate_with_history(&history, 1, false, |reset| {
+            assert!(reset);
+            0xBAD0_0001
+        }), Err(0xBAD0_0001));
+        assert_eq!(super::evaluate_with_history(&history, 1, false, |reset| {
+            assert!(reset);
+            1
+        }), Ok(true));
+        assert_eq!(super::evaluate_with_history(&history, 2, false, |_| 1), Ok(false));
     }
 
     #[test]
@@ -2654,6 +2762,35 @@ mod tests {
         }
         assert_eq!(super::sr_override(""), None);
         assert_eq!(super::sr_override("auto"), None);
+    }
+
+    #[test]
+    fn nexus_failed_dlss_resize_retains_previous_compatible_feature() {
+        use super::{FeatureSlot, FeatureRequest, Arc};
+        let mut slot = FeatureSlot::<u32>::default();
+        let first = FeatureRequest { render: [1280, 720], output: [1920, 1080], quality: 2, auto_exposure: true, packed: None };
+        let other = FeatureRequest { output: [2560, 1440], ..first };
+        let original = Arc::new(1);
+        assert!(slot.publish_creation(first, &Some(original.clone())).is_none());
+        assert!(slot.publish_creation(other, &None).is_none());
+        assert!(Arc::ptr_eq(slot.feature.as_ref().unwrap(), &original));
+        assert!(slot.refused == Some(other));
+        let next = Arc::new(2);
+        let old = slot.publish_creation(other, &Some(next.clone())).unwrap();
+        assert!(Arc::ptr_eq(&old, &original));
+        assert!(Arc::ptr_eq(slot.feature.as_ref().unwrap(), &next));
+        assert!(slot.refused.is_none());
+    }
+
+    #[test]
+    fn nexus_context_prewarm_requires_exact_selected_dimensions_and_exposure() {
+        let request = super::context_sr_request(Console::SeriesS, [1280,720], [1920,1080], 2.0/3.0, true).unwrap();
+        assert_eq!(request.render, [1280,720]);
+        assert_eq!(request.output, [1920,1080]);
+        assert_eq!(request.quality, 2);
+        assert!(super::context_sr_request(Console::SeriesS, [1920,1080], [1920,1080], 2.0/3.0, true).is_none());
+        assert!(super::context_sr_request(Console::SeriesS, [1280,720], [1920,1080], 2.0/3.0, false).is_none());
+        assert!(super::context_sr_request(Console::SeriesS, [1920,1080], [1920,1080], 1.0, true).is_none());
     }
 
     #[test]

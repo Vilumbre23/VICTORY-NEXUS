@@ -43,7 +43,12 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
+    #[cfg(test)]
     fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+        self.insert_retiring(key, value, budget, &mut Vec::new());
+    }
+
+    fn insert_retiring(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -60,12 +65,46 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                // Retire outside the shard lock if storage was reserved.
+                // Under OOM the original synchronous eviction still works.
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+}
+
+// Adapted from VODKA v0.7.7: free large decoded buffers off-lock.
+thread_local! {
+    static RETIRED: std::cell::RefCell<Vec<Arc<Vec<u8>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn remember(bucket: &Mutex<Shard>, key: Key, decoded: &Arc<Vec<u8>>, limit: usize) {
+    RETIRED.with(|retired| {
+        let mut retired = retired.borrow_mut();
+        debug_assert!(retired.is_empty());
+        let _ = retired.try_reserve_exact(MAX_ENTRIES);
+        {
+            bucket.lock().unwrap_or_else(|e| e.into_inner())
+                .insert_retiring(key, decoded.clone(), limit, &mut retired);
+        }
+        retired.clear();
+    });
+}
+
+fn allocate_output(size: usize, mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>, release: impl FnOnce()) -> Result<Vec<u8>, std::collections::TryReserveError> {
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        release();
+        reserve(&mut data, size)?;
+    }
+    // Keep the existing initialized-output decoder contract.
+    data.resize(size, 0);
+    Ok(data)
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -234,7 +273,9 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
+        let mut data = allocate_output(size as usize, Vec::try_reserve_exact, release_decoded).map_err(|_| {
+            super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+        })?;
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
@@ -244,10 +285,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        remember(bucket, key, &decoded, limit);
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -644,6 +682,37 @@ pub(super) mod tests {
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
         cache.insert(key(0), Arc::new(vec![3; 8]), 8);
         assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+    }
+
+    #[test]
+    fn nexus_retired_buffers_survive_until_after_shard_unlock() {
+        let bucket = Mutex::new(Shard::default());
+        let old = Arc::new(vec![1u8; 8]);
+        let weak = Arc::downgrade(&old);
+        bucket.lock().unwrap().insert(key(0), old, 8);
+        let mut retired = Vec::with_capacity(1);
+        {
+            bucket.lock().unwrap().insert_retiring(key(1), Arc::new(vec![2u8; 8]), 8, &mut retired);
+        }
+        assert!(bucket.try_lock().is_ok());
+        assert_eq!(retired.len(), 1);
+        assert!(weak.upgrade().is_some());
+        retired.clear();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn nexus_output_allocation_retries_once_and_initializes_every_byte() {
+        let calls = std::cell::Cell::new(0);
+        let releases = std::cell::Cell::new(0);
+        let data = allocate_output(32, |v, size| {
+            calls.set(calls.get() + 1);
+            v.try_reserve_exact(if calls.get() == 1 { usize::MAX } else { size })
+        }, || releases.set(releases.get() + 1)).unwrap();
+        assert_eq!(data, vec![0; 32]);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(releases.get(), 1);
+        assert!(allocate_output(32, |v, _| v.try_reserve_exact(usize::MAX), || {}).is_err());
     }
 
     #[test]

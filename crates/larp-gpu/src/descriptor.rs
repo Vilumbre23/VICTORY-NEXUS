@@ -1431,8 +1431,13 @@ fn read_words<const N: usize>(handle: u64) -> [u32; N] {
         }
         return words;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    unsafe { (handle as *const [u32; N]).read_unaligned() }
+    // Keep the unaligned descriptor reads within the stripe retry
+    // protocol too (VODKA 0.7.7). Byte arrays have alignment one.
+    let words = handle as *const [u8; 4];
+    std::array::from_fn(|i| {
+        // SAFETY: the caller supplies a live descriptor with N words.
+        u32::from_ne_bytes(unsafe { words.add(i).read_volatile() })
+    })
 }
 
 /// Diagnostics, per frame: record reads that read again for a write of the

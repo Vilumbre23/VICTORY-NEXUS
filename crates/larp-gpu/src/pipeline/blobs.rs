@@ -152,20 +152,27 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    if let Err(e) = save_created_checked() {
+        tracing::warn!(error = %e, "pipeline cache: metadata checkpoint failed; will retry");
+    }
+}
+
+fn save_created_checked() -> std::io::Result<()> {
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => return Err(e),
         _ => {}
     }
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        Some(Err(e)) => return Err(e),
         None => {}
     }
+    Ok(())
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -519,6 +526,12 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
+    }
+    // In the explicit offline command, verify the payload before allowing
+    // either the manifest or the description path to skip creation.
+    // Gameplay keeps the fast index; real PSO loads validate the blob.
+    if super::make::offline_replay() {
+        return valid_payload(name);
     }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
@@ -1030,6 +1043,11 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     });
     drop(queued);
     if !sent {
+        // A disconnected writer is a failed persistence operation, not
+        // a successfully completed queue item.
+        if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!("pipeline blobs: writer unavailable; entry was not persisted");
+        }
         forget(name, &blob);
     }
 }
@@ -1076,6 +1094,8 @@ fn send(job: Job) -> bool {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                         if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
+                        } else if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                            tracing::warn!("pipeline blobs: no cache directory for queued entry");
                         }
                         forget(&name, &blob);
                     },
@@ -1255,6 +1275,29 @@ fn request_save() {
     send(Job::Created);
 }
 
+/// Offline preparation must not report success while writes are still queued.
+pub(super) fn finish_offline() -> Result<(), String> {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drop(done.wait_timeout_while(held, Duration::from_secs(120), |_| {
+        COUNTS.queue.load(Acquire) > 0
+    }).unwrap_or_else(|e| e.into_inner()));
+    save_created_checked().map_err(|e| format!("offline pipeline history/manifest could not be saved: {e}"))?;
+    if metadata_pending() {
+        return Err("offline pipeline metadata still pending after checkpoint".into());
+    }
+    report_cache_reuse("offline recorded");
+    let remaining = COUNTS.queue.load(Acquire);
+    let writes = COUNTS.write_failed.load(Relaxed);
+    let no_blob = COUNTS.blob_failed.load(Relaxed);
+    let no_room = COUNTS.no_room.load(Relaxed);
+    let shaders = crate::shader_cache::store_failures();
+    if remaining != 0 || writes != 0 || no_blob != 0 || no_room != 0 || shaders != 0 {
+        return Err(format!("offline cache incomplete: {remaining} pending writes, {writes} write errors, {no_blob} unavailable blobs, {no_room} no-room drops, {shaders} shader store errors"));
+    }
+    Ok(())
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
@@ -1266,6 +1309,12 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    let pending = COUNTS.queue.load(Acquire);
+    if pending != 0 {
+        tracing::warn!(pending, "pipeline cache: shutdown writer grace expired");
+    } else {
+        tracing::info!("pipeline cache: shutdown writer queue drained");
+    }
     say("the end");
 }
 

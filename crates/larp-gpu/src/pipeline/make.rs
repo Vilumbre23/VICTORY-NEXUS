@@ -141,10 +141,31 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     }
 }
 
+// Optional NEXUS reserve for the title's allocations after the menu.
+// Never lower the established safety floors, including on bad input.
+fn configured_preload_floor(base: u64, raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| base.max(mb.clamp(0, 16384) << 20))
+        .unwrap_or(base)
+}
+
+fn effective_preload_floor(tier: u8) -> Option<u64> {
+    let base = preload_floor_for(preload_no_depth_mode(), tier)?;
+    static DRAWN: OnceLock<u64> = OnceLock::new();
+    static UNSEEN: OnceLock<u64> = OnceLock::new();
+    let (cell, key) = if tier == TIER_DRAWN {
+        (&DRAWN, "LARP_NEXUS_DRAWN_FREE_MB")
+    } else {
+        (&UNSEEN, "LARP_NEXUS_UNSEEN_FREE_MB")
+    };
+    Some(*cell.get_or_init(|| configured_preload_floor(base, std::env::var(key).ok().as_deref())))
+}
+
 fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     match headroom {
         Some((commit, phys)) => commit >= floor && phys >= floor,
-        None => true,
+        // An unavailable memory sample cannot authorize optional PSOs.
+        None => false,
     }
 }
 
@@ -288,6 +309,7 @@ impl PreloadChecks {
 }
 
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_LATE_REJECTED: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_CHECKS: PreloadChecks = PreloadChecks::new();
 
 pub(crate) fn resample_drawn_preloads() {
@@ -295,11 +317,11 @@ pub(crate) fn resample_drawn_preloads() {
 }
 
 pub(crate) fn drawn_preload_floor() -> Option<u64> {
-    preload_floor_for(preload_no_depth_mode(), TIER_DRAWN)
+    effective_preload_floor(TIER_DRAWN)
 }
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+    let Some(floor) = effective_preload_floor(tier) else {
         return false;
     };
     let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
@@ -470,7 +492,7 @@ impl Pending {
     }
 
     fn should_preload_keep(&self) -> bool {
-        if self.computes() {
+        if OFFLINE_REPLAY.load(Ordering::Relaxed) || self.computes() {
             return false;
         }
         let tier = self.preload_tier();
@@ -601,6 +623,20 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
+        // A driver call can take long enough for the title or another
+        // compiler to spend the earlier headroom. Recheck the speculative
+        // decision before publishing an immutable resident PSO.
+        static RECHECK: OnceLock<bool> = OnceLock::new();
+        let keep_preload = if keep_preload && *RECHECK.get_or_init(|| {
+            std::env::var_os("LARP_NEXUS_RECHECK_PRELOAD").is_some_and(|v| v == "1")
+        }) && !effective_preload_floor(self.preload_tier()).is_some_and(|floor| {
+            avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= floor)
+        }) {
+            PRELOAD_LATE_REJECTED.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            keep_preload
+        };
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -741,9 +777,19 @@ impl Pending {
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
+    fn decoration_bake(&self) -> bool {
+        self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.decoration_bake()
+    }
+
+    // These named one-shot bakes are not interchangeable with ordinary
+    // world draws. When the title watchdog is supported, preserve them
+    // rather than silently losing their persistent output on a slow PSO.
+    fn required_world(&self) -> bool {
+        self.culls() || (self.decoration_bake() && waits_for_all())
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -939,6 +985,30 @@ fn notify_done() {
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
+/// Recording workers may arrive out of order. Never reopen an older
+/// frame's budget or let it reset the current frame's reservations.
+/// The MAX sentinel is used only before the first reservation.
+fn wait_budget_spent(previous: u64, spent: Duration, frame: u64) -> Option<Duration> {
+    if previous == frame {
+        Some(spent)
+    } else if previous == u64::MAX || frame > previous {
+        Some(Duration::ZERO)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn nexus_pipeline_wait_budget_rejects_late_recording_threads() {
+    let spent = Duration::from_millis(80);
+    assert_eq!(wait_budget_spent(u64::MAX, Duration::ZERO, 0), Some(Duration::ZERO));
+    assert_eq!(wait_budget_spent(9, spent, 9), Some(spent));
+    assert_eq!(wait_budget_spent(9, spent, 8), None);
+    assert_eq!(wait_budget_spent(9, spent, 10), Some(Duration::ZERO));
+    assert_eq!(wait_budget_spent(10, WAIT_BUDGET, 9), None);
+    assert_eq!(wait_budget_spent(10, WAIT_BUDGET, 10), Some(WAIT_BUDGET));
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -1007,8 +1077,53 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     result?.as_ref()
 }
 
+// At most one extra short asynchronous wait for indirect geometry in
+// an entire frame, shared by every recording/translation thread.
+// A late thread from an older frame must not reopen the budget.
+fn reserve_indirect_grace(last: &AtomicU64, frame: u64) -> bool {
+    let token = frame.saturating_add(1);
+    last.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |old| (old < token).then_some(token)).is_ok()
+}
+
+/// Available in every build, including the ordinary Windows Release.
+pub(super) fn indirect_missing_reason(p: &Pending) -> &'static str {
+    match p.made.get() {
+        None => "pending",
+        Some(None) => "shader or host pipeline refused",
+        Some(Some(_)) => "became ready",
+    }
+}
+
+pub(super) fn ready_indirect(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = ready(p) {
+        return Some(made);
+    }
+    // No synchronous compilation here: ordinary ready() already queued
+    // the request. A terminal failure must never be retried on every draw.
+    static LAST_GRACE: AtomicU64 = AtomicU64::new(0);
+    if p.made.get().is_none() && p.is_async_geometry()
+        && reserve_indirect_grace(&LAST_GRACE, crate::frame::current())
+    {
+        let started = Instant::now();
+        until_made(p, Duration::from_millis(2));
+        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, started.elapsed().as_micros() as u64);
+    }
+    peek(p)
+}
+
+#[test]
+fn nexus_indirect_grace_is_shared_and_never_reopens_an_older_frame() {
+    let last = AtomicU64::new(0);
+    assert!(reserve_indirect_grace(&last, 0));
+    assert!(!reserve_indirect_grace(&last, 0));
+    assert!(reserve_indirect_grace(&last, 2));
+    assert!(!reserve_indirect_grace(&last, 1));
+    assert!(!reserve_indirect_grace(&last, 2));
+    assert!(reserve_indirect_grace(&last, 3));
+}
+
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
-    if p.culls() {
+    if p.required_world() {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
@@ -1147,8 +1262,11 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+    {
+        // Serialize entry with exit and episode retirement. Otherwise an
+        // earlier waiter can mark a newly active episode as ended.
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
+        IN_WAIT.fetch_add(1, Ordering::Relaxed);
         match episode.as_mut() {
             Some(e) => e.ended = None,
             None => {
@@ -1167,11 +1285,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let startup = recovering_preloads();
-    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
+    // A live-world cull is essential, but a driver call on the title
+    // thread cannot be interrupted by the required-PSO watchdog.
+    let made_here_flag = (startup || !p.required_world()) && allow_inline_compile(startup) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
+        if p.required_world() { bump(p); }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
@@ -1234,6 +1355,21 @@ fn process_memory_mb() -> (usize, usize) {
 }
 
 const FIRST_WARNING: Duration = Duration::from_secs(5);
+// Essential dispatches cannot be dropped safely. If their producer is
+// stuck for this long, terminate with evidence rather than feed the title
+// watchdog forever or execute with stale culling counts.
+const REQUIRED_PSO_LIMIT: Duration = Duration::from_secs(180);
+
+fn required_wait_expired(limit: Option<Duration>, elapsed: Duration) -> bool {
+    limit.is_none() && elapsed >= REQUIRED_PSO_LIMIT
+}
+
+#[test]
+fn nexus_required_pso_watchdog_does_not_turn_into_a_dropped_dispatch() {
+    assert!(!required_wait_expired(None, REQUIRED_PSO_LIMIT - Duration::from_millis(1)));
+    assert!(required_wait_expired(None, REQUIRED_PSO_LIMIT));
+    assert!(!required_wait_expired(Some(Duration::from_secs(4)), REQUIRED_PSO_LIMIT));
+}
 
 fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     if elapsed < *next {
@@ -1245,7 +1381,7 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
 
 fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
-    if startup || p.culls() {
+    if startup || p.required_world() {
         return None;
     }
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
@@ -1268,6 +1404,12 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
                 "pipeline: a draw or dispatch is still waiting for it"
             );
         }
+        if required_wait_expired(limit, elapsed) && p.made.get().is_none() {
+            crate::host::fail(format_args!(
+                "required pipeline {} did not publish after {} seconds (frame {frame}, shaders {:?})",
+                p.key(), elapsed.as_secs(), p.shaders
+            ));
+        }
         if limit.is_some_and(|max| elapsed >= max) {
             if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -1284,10 +1426,7 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
         if p.made.get().is_some() || (limit.is_some() && p.slow.load(Ordering::Relaxed)) {
             break;
         }
-        let mut delay = Duration::from_secs(1);
-        if let Some(max) = limit {
-            delay = delay.min(max.saturating_sub(started.elapsed()));
-        }
+        let delay = Duration::from_secs(1).min(limit.unwrap_or(REQUIRED_PSO_LIMIT).saturating_sub(started.elapsed()));
         drop(done.wait_timeout(held, delay).unwrap_or_else(|e| e.into_inner()));
     }
 }
@@ -1432,10 +1571,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump_requested(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -1457,6 +1593,22 @@ fn bump(p: &Arc<Pending>) {
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop_any`] passes it over then); whether
 /// it did.
+fn inline_compile_policy(startup: bool, adaptive: bool, warm_mapped: bool) -> bool {
+    startup || !adaptive || warm_mapped
+}
+
+fn allow_inline_compile(startup: bool) -> bool {
+    inline_compile_policy(startup, drivercache::adaptive(), drivercache::warm_mapped())
+}
+
+#[test]
+fn nexus_inline_compile_respects_driver_cache_in_every_wait_path() {
+    assert!(inline_compile_policy(true, true, false));
+    assert!(inline_compile_policy(false, false, false));
+    assert!(inline_compile_policy(false, true, true));
+    assert!(!inline_compile_policy(false, true, false));
+}
+
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
@@ -1530,6 +1682,26 @@ pub(crate) fn making_now() -> u64 {
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
+// A synchronous driver compile can outlast its reservation. Charge its
+// actual elapsed time, not merely the reserved duration. Otherwise the
+// next persistent draw receives time that the previous draw already spent.
+fn settle_wait_reservation(available: Duration, reserved: Duration, elapsed: Duration) -> Duration {
+    if elapsed > reserved {
+        available.saturating_sub(elapsed - reserved)
+    } else {
+        available.saturating_add(reserved - elapsed)
+    }
+}
+
+#[test]
+fn nexus_lasting_wait_charges_driver_overruns_and_refunds_unused_time() {
+    let ms = Duration::from_millis;
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(140)), ms(160));
+    assert_eq!(settle_wait_reservation(ms(20), ms(100), ms(140)), Duration::ZERO);
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(40)), ms(260));
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(100)), ms(200));
+}
+
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
 /// all of a frame's such waits together, and what is banked
@@ -1553,9 +1725,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame != frame {
-            (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
-        }
+        let Some(frame_spent) = wait_budget_spent(spent.frame, spent.frame_spent, frame) else {
+            return;
+        };
+        (spent.frame, spent.frame_spent) = (frame, frame_spent);
         let now = Instant::now();
         let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
         let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
@@ -1571,25 +1744,31 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.computes() && allow_inline_compile(recovering_preloads()) && claim(p) {
         make_here(p);
     } else {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    let waited = elapsed;
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
-            spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
+            spent.frame_spent = if waited > left {
+                spent.frame_spent.saturating_add(waited - left)
+            } else {
+                spent.frame_spent.saturating_sub(left - waited)
+            };
         }
         if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = (*banked + (left - waited)).min(LASTING_BANK);
+            *banked = settle_wait_reservation(*banked, left, waited).min(LASTING_BANK);
         }
     }
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    let kept = p.made.get().is_some();
+    let kept = matches!(p.made.get(), Some(Some(_)));
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -1635,6 +1814,101 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+// Unlike replacing Pending::made, retiring an exclusively map-owned
+// object cannot invalidate a borrowed host PSO or a title pipeline handle.
+// Protect all previously drawn/bake/cull/compute pipelines. Under severe
+// pressure an unused shadow PSO may also be recovered from its disk blob.
+fn trim_tier(tier: u8, headroom: u64) -> bool {
+    matches!(tier, TIER_NO_DEPTH_OTHER | TIER_PREDICTED)
+        || (tier == TIER_NO_DEPTH_SHADOW && headroom < (1536 << 20))
+}
+
+fn can_trim(p: &Arc<Pending>, owners: usize, headroom: u64) -> bool {
+    Arc::strong_count(p) == owners
+        && Arc::weak_count(p) == 0
+        && p.asked.load(Ordering::Acquire) == u64::MAX
+        && !p.computes()
+        && trim_tier(p.preload_tier(), headroom)
+        && matches!(p.made.get(), Some(Some(_)))
+}
+
+fn trim_unused_preloads(headroom: u64) -> usize {
+    // Snapshot candidates, then validate the persistent copies without
+    // holding SHARED. The second ownership check closes the creation race.
+    let candidates: Vec<_> = {
+        let Ok(shared) = SHARED.try_lock() else { return 0 };
+        let Some(map) = shared.as_ref() else { return 0 };
+        map.values().filter(|p| can_trim(p, 1, headroom)).take(32).cloned().collect()
+    };
+    let mut retired = 0;
+    for p in candidates {
+        if recovering_preloads() || waiting() != 0 {
+            break;
+        }
+        if !super::manifest::expected(p.key()).is_some_and(|name| super::blobs::valid_payload(&name)) {
+            continue;
+        }
+        let removed = {
+            let Ok(mut shared) = SHARED.try_lock() else { continue };
+            let Some(map) = shared.as_mut() else { continue };
+            if map.get(p.key()).is_some_and(|current| Arc::ptr_eq(current, &p) && can_trim(current, 2, headroom)) {
+                map.remove(p.key())
+            } else {
+                None
+            }
+        };
+        // COM destruction and driver work happen outside SHARED.
+        if let Some(old) = removed {
+            retired += 1;
+            drop(old);
+        }
+    }
+    retired
+}
+
+fn start_nexus_trim_worker() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if !std::env::var_os("LARP_NEXUS_TRIM_UNUSED").is_some_and(|v| v == "1") {
+            return;
+        }
+        let worker = std::thread::Builder::new().name("nexus-unused-pso-trim".into()).spawn(|| {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+            // SAFETY: only the priority of this maintenance thread changes.
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE); }
+            let mut low = false;
+            let mut total = 0usize;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                if recovering_preloads() || waiting() != 0 {
+                    low = false;
+                    continue;
+                }
+                let Some((commit, physical)) = avail_memory_headroom() else {
+                    low = false;
+                    continue;
+                };
+                let headroom = commit.min(physical);
+                let pressure = headroom < (2u64 << 30);
+                if low && pressure {
+                    let count = trim_unused_preloads(headroom);
+                    total += count;
+                    if count != 0 {
+                        tracing::info!(count, total, headroom_mb = headroom >> 20,
+                            "NEXUS pipelines: retired unused speculative PSOs with verified disk blobs");
+                    }
+                    // Give the driver and OS time to reclaim the pages.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                low = pressure;
+            }
+        });
+        if let Err(error) = worker {
+            tracing::warn!(%error, "NEXUS: could not start unused pipeline maintenance");
+        }
+    });
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -1789,6 +2063,41 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     }
 }
 
+// Exact PSO state keys measured in the R4 story session, not whole
+// shader families. Prior draw history still wins. Keep at most these six
+// candidates under the existing predicted-tier RAM and VRAM checks.
+fn nexus_measured_stall_key(key: &str) -> bool {
+    matches!(key,
+        "36f17b71eee589754ca9b8cf31206f82" |
+        "3183f30c2ad6b36ca9771f35b0db34db" |
+        "91a727857c813b9a7e3413b9ffefb4f0" |
+        "a097b250f8145a7e9a864442f2ce5f1b" |
+        "48171db192197c54131c742b1d64a116" |
+        "860c083c452e76d06f0063ae9d750323")
+}
+
+fn nexus_mark_measured_stall(p: &Pending) {
+    if OFFLINE_REPLAY.load(Ordering::Relaxed)
+        || preload_no_depth_mode() != PreloadNoDepthMode::Auto
+        || p.computes() || p.base.is_some() || !nexus_measured_stall_key(p.key())
+    {
+        return;
+    }
+    let tier = p.preload_tier();
+    if matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+        let _ = p.preload_tier.compare_exchange(tier, TIER_PREDICTED,
+            Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_measured_stalls_match_full_state_key_only() {
+    assert!(nexus_measured_stall_key("48171db192197c54131c742b1d64a116"));
+    assert!(!nexus_measured_stall_key("48171db192197c54131c742b1d64a117"));
+    assert!(!nexus_measured_stall_key("48171db192197c54"));
+}
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
@@ -1822,6 +2131,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
+    nexus_mark_measured_stall(&p);
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
@@ -1899,12 +2209,38 @@ fn select_lazy(
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
+#[derive(Default)]
+struct ListedReport {
+    listed: usize,
+    queued: u64,
+    missing: u64,
+}
+
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
+    if let Err(e) = spawn_listed(lazy, replay_drawn, plan) {
+        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
+    }
+    progress();
+}
+
+fn spawn_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> std::io::Result<std::thread::JoinHandle<ListedReport>> {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+    std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let _listing = listing;
         let began = Instant::now();
+        // The indirect clamp is a layer-owned PSO, not a recorded title PSO.
+        // Create it during startup on the actual host device, not on the
+        // first indirect draw/dispatch of the world.
+        if !OFFLINE_REPLAY.load(Ordering::Relaxed)
+            && std::env::var_os("LARP_NEXUS_PREWARM_INDIRECT").is_some_and(|v| v == "1")
+            && crate::host::host().is_some()
+        {
+            let started = Instant::now();
+            let ready = crate::indirect::own_pipeline().is_some();
+            tracing::info!(ready, ms = started.elapsed().as_secs_f64() * 1000.0,
+                "NEXUS indirect clamp startup preparation");
+        }
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
         if !lazy {
@@ -1914,7 +2250,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
         if lazy && !replay_drawn && !predict {
             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
-            return;
+            return ListedReport::default();
         }
         let mut list = super::created::list();
         let with_variant = prior_quads();
@@ -1985,6 +2321,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                     related_preloads += 1;
                 }
             }
+            nexus_mark_measured_stall(&p);
             if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
                 return;
             }
@@ -2032,11 +2369,78 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
+        ListedReport { listed: count, queued, missing: without_shader }
+    })
+}
+
+// This command owns the process, never maps or executes the game, and
+// reuses the exact saved PSO descriptions rather than shader/stub pairs.
+// Do not hold thousands of graphics PSOs resident in a process that exits.
+static OFFLINE_REPLAY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn offline_replay() -> bool {
+    OFFLINE_REPLAY.load(Ordering::Acquire)
+}
+
+pub fn prepare_recorded_pipelines() -> Result<(), String> {
+    if lazy_pipelines() {
+        return Err("recorded pipeline preparation requires LARP_LAZY_PIPELINES=0".into());
     }
-    progress();
+    if OFFLINE_REPLAY.swap(true, Ordering::AcqRel) {
+        return Err("recorded pipeline preparation already started".into());
+    }
+    let reader = match spawn_listed(false, false, Predictions::default()) {
+        Ok(reader) => reader,
+        Err(e) => {
+            set_worker_phase(&HOLD, false);
+            return Err(format!("could not start recorded pipeline reader: {e}"));
+        }
+    };
+    let mut last = Instant::now();
+    let mut stall = StallWatch::default();
+    while phases_pending(&LISTING, &WAITING) {
+        let pending = waiting();
+        let finished = FINISHED.load(Ordering::Relaxed);
+        let now = Instant::now();
+        stall.check(pending, finished, now, || report_stall(pending, finished));
+        if last.elapsed() >= Duration::from_secs(2) {
+            tracing::info!(finished, pending, listing = LISTING.load(Ordering::Relaxed),
+                "NEXUS recorded pipeline preparation");
+            println!("PROGRESS {finished}/{}", finished.saturating_add(pending));
+            last = now;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let report = reader.join().map_err(|_| "recorded pipeline reader panicked".to_owned());
+    set_worker_phase(&HOLD, false);
+    // Flush even if a record was missing or refused; the useful work is
+    // still needed at the next launch. No title/save operation is involved.
+    let flushed = super::blobs::finish_offline();
+    let report = report?;
+    if report.listed == 0 || report.queued == 0 {
+        return Err("no recorded pipeline descriptions were available; keep the existing cache/history".into());
+    }
+    let (mut ready, mut failed, mut unresolved) = (0usize, 0usize, 0usize);
+    if let Some(map) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for p in map.values() {
+            match p.made.get() {
+                Some(Some(_)) => ready += 1,
+                Some(None) => failed += 1,
+                None if p.warmed.load(Ordering::Relaxed) => ready += 1,
+                None => unresolved += 1,
+            }
+        }
+    }
+    tracing::info!(listed = report.listed, queued = report.queued,
+        missing = report.missing, ready, failed, unresolved,
+        "NEXUS recorded pipeline preparation result");
+    println!("Recorded pipelines: {} listed, {} ready or cached, {} failed, {} unresolved, {} missing shader records",
+        report.listed, ready, failed, unresolved, report.missing);
+    flushed?;
+    if ready == 0 || failed != 0 || unresolved != 0 || report.missing != 0 {
+        return Err("recorded pipeline preparation is incomplete; inspect the log before playing".into());
+    }
+    Ok(())
 }
 
 /// The once-only reader can still be resolving its first job when the
@@ -2164,6 +2568,7 @@ pub fn wait_until_all_made() {
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    start_nexus_trim_worker();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -2174,6 +2579,7 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+        preload_late_rejected = PRELOAD_LATE_REJECTED.load(Ordering::Relaxed),
         cut_preloads = CUTS.load(Ordering::Relaxed),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
@@ -2354,6 +2760,12 @@ fn progress() {
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    if !recovering_preloads()
+                        && DXIL_SHED_REQUESTED.swap(false, Ordering::AcqRel)
+                        && gameplay_dxil_shed_needed(super::kept()[3], avail_memory_headroom())
+                    {
+                        super::shed_dxil();
+                    }
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -2446,9 +2858,10 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
+        let Some(frame_spent) = wait_budget_spent(spent.0, spent.1, frame) else {
+            return;
+        };
+        *spent = (frame, frame_spent);
         let left = WAIT_BUDGET.saturating_sub(spent.1);
         spent.1 += left;
         left
@@ -2459,17 +2872,23 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
+    if !p.slow.load(Ordering::Relaxed) && !p.computes()
+        && allow_inline_compile(recovering_preloads()) && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
+            spent.1 = if elapsed > left {
+                spent.1.saturating_add(elapsed - left)
+            } else {
+                spent.1.saturating_sub(left - elapsed)
+            };
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -2478,7 +2897,7 @@ fn wait(p: &Pending, frame: u64) {
         started.elapsed().as_micros() as u64,
     );
     #[cfg(feature = "diagnostics")]
-    p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    p.evidence.budget_wait_us.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Where a pipeline stands with the makers.
@@ -2704,6 +3123,20 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+
+    // Move the existing request instead of cloning it into the lane. A
+    // lasting bake can be bumped repeatedly while workers are occupied.
+    fn bump_requested(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if let Some(at) = self.requested.iter().position(|entry| Arc::ptr_eq(entry, p)) {
+            if at != 0 {
+                let entry = self.requested.remove(at).expect("position is in the lane");
+                self.requested.push_front(entry);
+            }
+        }
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -3206,6 +3639,32 @@ fn worker_plan(
     }
 }
 
+/// NEXUS loading profile: treat an explicit worker count as a ceiling,
+/// not as permission to ignore physical/commit headroom. Keep the fitted
+/// workers alive across loading phases; Work::for_worker still parks the
+/// surplus during gameplay. Speculative recovery slots retire as before.
+fn nexus_worker_plan(
+    logical: usize,
+    ram_gib: Option<u64>,
+    asked: Option<usize>,
+    amd: bool,
+    headroom: Option<u64>,
+    recover: bool,
+) -> WorkerPlan {
+    let ceiling = asked.unwrap_or_else(|| hold_workers_for(logical, ram_gib))
+        .clamp(1, logical.clamp(1, 24))
+        .min(if amd { 8 } else { 24 });
+    let initial = match headroom {
+        Some(bytes) => fit_to_free_ram((ceiling, ceiling), Some(bytes)).1,
+        None => ceiling.min(memory_cap(ram_gib)),
+    };
+    WorkerPlan {
+        steady: initial,
+        initial,
+        spawn: if recover && headroom.is_some() { ceiling } else { initial },
+    }
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
@@ -3223,15 +3682,23 @@ fn worker_count() -> WorkerPlan {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let avail_phys = memory_status().map(|m| m.ull_avail_phys);
+    let memory = memory_status();
+    let avail_phys = memory.as_ref().map(|m| m.ull_avail_phys);
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
+    let nexus = std::env::var_os("LARP_PRELOAD_NEXUS").is_some_and(|v| v == "1");
     let recover = startup_active()
-        && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
+        && (nexus || std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1"))
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let amd = larp_shader::emit::host_is_amd();
+    let plan = if nexus {
+        let headroom = memory.as_ref().map(|m| m.ull_avail_phys.min(m.ull_avail_page_file));
+        nexus_worker_plan(logical, ram_gib, asked, amd, headroom, recover)
+    } else {
+        worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover)
+    };
     tracing::info!(
-        workers = plan.steady, while_held = plan.initial, logical,
+        workers = plan.steady, while_held = plan.initial, spawn = plan.spawn, nexus, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
@@ -3597,7 +4064,7 @@ fn workers() -> bool {
         let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
             (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
         });
-        let prebind_on_worker = prebind::enabled();
+        let prebind_on_worker = !OFFLINE_REPLAY.load(Ordering::Relaxed) && prebind::enabled();
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
@@ -3671,6 +4138,24 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+static DXIL_SHED_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+// Retain a modest warm working set during gameplay. Startup still sheds
+// as before; unknown headroom retains the previous conservative policy.
+fn gameplay_dxil_shed_needed(bytes: u64, headroom: Option<(u64, u64)>) -> bool {
+    bytes >= (256 << 20) || headroom.is_none_or(|(commit, ram)| commit.min(ram) < (3u64 << 30))
+}
+
+#[cfg(test)]
+#[test]
+fn gameplay_dxil_shedding_respects_memory_headroom() {
+    let plenty = Some((8u64 << 30, 4u64 << 30));
+    assert!(!gameplay_dxil_shed_needed(4 << 20, plenty));
+    assert!(gameplay_dxil_shed_needed(256 << 20, plenty));
+    assert!(gameplay_dxil_shed_needed(4 << 20, Some((2u64 << 30, 8u64 << 30))));
+    assert!(gameplay_dxil_shed_needed(4 << 20, Some((8u64 << 30, 2u64 << 30))));
+    assert!(gameplay_dxil_shed_needed(4 << 20, None));
+}
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
@@ -3678,7 +4163,9 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        // finished() also runs on title threads. Never scan shader cache
+        // files synchronously from a draw that happened to finish a batch.
+        DXIL_SHED_REQUESTED.store(true, Ordering::Release);
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -3734,6 +4221,16 @@ mod tests {
         assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn nexus_named_decoration_bake_is_lasting_but_ordinary_pixel_is_not() {
+        let bake = Pending::new(vec![test_shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])], None);
+        let ordinary = Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None);
+        assert!(bake.decoration_bake());
+        assert!(bake.lasting());
+        assert!(!ordinary.decoration_bake());
+        assert!(!ordinary.lasting());
     }
 
     #[test]
@@ -4162,6 +4659,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_urgent_bumps_move_one_request_without_growing_the_lane() {
+        let mut queue = Queue::new();
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        for p in [&a, &b, &c] {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        for _ in 0..1000 {
+            queue.bump_requested(&c);
+            queue.bump_requested(&b);
+            assert_eq!(queue.requested.len(), 3);
+        }
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &b));
+        queue.bump_requested(&b);
+        assert_eq!(queue.requested.len(), 2);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &a));
+        assert!(queue.pop_requested(0).is_none());
+    }
+
+    #[test]
     fn wake_targets_match_worker_eligibility() {
         for bulk in [false, true] {
             for worker in 0..8 {
@@ -4539,6 +5058,25 @@ mod tests {
     }
 
     #[test]
+    fn nexus_loading_workers_are_fitted_and_survive_menu_exit() {
+        let plan = nexus_worker_plan(28, Some(24), Some(12), false, Some(12 * GIB), true);
+        assert_eq!(plan, WorkerPlan { steady: 8, initial: 8, spawn: 12 });
+        let mut queue = Queue::new();
+        queue.finish_spawning(plan.initial, plan.spawn);
+        queue.end_phase(false);
+        for i in 0..plan.spawn {
+            assert_eq!(queue.retire_worker(i, &plan, false), i >= plan.initial);
+        }
+        // Idle loading workers are parked, not allowed to compete with draws.
+        assert!(matches!(Work::for_worker(7, 3, 3, false), Work::Parked));
+        assert!(matches!(Work::for_worker(7, 3, 3, true), Work::Any));
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(12), false, Some(3 * GIB), true).initial, 2);
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(12), false, None, true).spawn, 6);
+        assert_eq!(nexus_worker_plan(28, Some(24), Some(24), true, Some(24 * GIB), true).spawn, 8);
+        assert_eq!(nexus_worker_plan(4, Some(24), Some(24), false, Some(24 * GIB), true).spawn, 4);
+    }
+
+    #[test]
     fn startup_recovery_requires_a_full_interval_for_each_slot() {
         let mut recovery = StartupRecovery::new(3, 5);
         let start = Instant::now();
@@ -4743,6 +5281,27 @@ mod tests {
     }
 
     #[test]
+    fn nexus_trim_never_targets_draw_history_or_compute_tiers() {
+        for headroom in [0, 1 << 30, 2 << 30, 8 << 30] {
+            assert!(!trim_tier(TIER_DRAWN, headroom));
+            assert!(!trim_tier(TIER_NONE, headroom));
+            assert!(trim_tier(TIER_NO_DEPTH_OTHER, headroom));
+            assert!(trim_tier(TIER_PREDICTED, headroom));
+            assert_eq!(trim_tier(TIER_NO_DEPTH_SHADOW, headroom), headroom < (1536 << 20));
+        }
+    }
+
+    #[test]
+    fn nexus_preload_reserve_never_reduces_base_floor() {
+        assert_eq!(configured_preload_floor(2 * GIB, Some("4096")), 4 * GIB);
+        assert_eq!(configured_preload_floor(4 * GIB, Some("6144")), 6 * GIB);
+        for raw in [None, Some("bad"), Some("1")] {
+            assert_eq!(configured_preload_floor(4 * GIB, raw), 4 * GIB);
+        }
+        assert_eq!(configured_preload_floor(4 * GIB, Some("18446744073709551615")), 16 * GIB);
+    }
+
+    #[test]
     fn drawn_samples_do_not_allow_unseen_preloads_below_their_floor() {
         for headroom in [(3 * GIB, 8 * GIB), (8 * GIB, 3 * GIB)] {
             let checks = PreloadChecks::new();
@@ -4770,14 +5329,14 @@ mod tests {
         }
         assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
         assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
-        assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
     }
 
     #[test]
     fn pressure_trim_resamples_drawn_without_reopening_an_unsafe_interval() {
         let checks = PreloadChecks::new();
         let floor = PRELOAD_DRAWN_FLOOR_BYTES;
-        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || None));
+        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || Some((8 * GIB, 8 * GIB))));
         assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, 1646 << 20))));
         checks.resample_drawn();
         assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor))));
@@ -4991,6 +5550,6 @@ mod tests {
         assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
     }
 }

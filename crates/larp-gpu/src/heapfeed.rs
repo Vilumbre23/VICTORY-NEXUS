@@ -1897,8 +1897,9 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
 /// `number` with all shards held briefly and released immediately; large writes
 /// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
 /// into `sc` to be coalesced completely outside the shard locks.
-/// Returns `(generation, small_min_at, small_max_end)`.
-fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
+/// Returns `(generation, small_min_at, small_max_end, needs_sort)`.
+/// The caller sorts after releasing the feed lock, before issuing copies.
+fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64, bool) {
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
@@ -1936,7 +1937,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut **guard;
             if !queued.is_empty() {
-                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
+                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, pieces| staging.taken_many(arena, number, pieces));
                 feed_queued.extend(queued.drain(..));
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
@@ -1955,10 +1956,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
         }
         generation
     };
-    if sources > 1 {
-        feed_queued.sort_unstable_by_key(|q| q.seq);
-    }
-    (generation, small_min, small_max)
+    (generation, small_min, small_max, sources > 1)
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
@@ -2259,7 +2257,13 @@ fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
     let Some(to) = from.checked_add(len) else {
         return true;
     };
-    ranges.is_empty() || ranges.iter().any(|&(a, b)| a < to && b > from)
+    // Canonical card-owned intervals are sorted and disjoint. Preserve the
+    // cheap linear path for the usual two frame heaps.
+    ranges.is_empty() || (from < to && if ranges.len() <= 8 {
+        ranges.iter().any(|&(a, b)| a < to && b > from)
+    } else {
+        intersects_sorted(from, to, ranges)
+    })
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -2369,7 +2373,8 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
         return out;
     }
     let mut at = from;
-    for &(a, b) in skip {
+    let first = if skip.len() > 8 { skip.partition_point(|&(_, b)| b <= from) } else { 0 };
+    for &(a, b) in &skip[first..] {
         if b <= at {
             continue;
         }
@@ -3592,17 +3597,16 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Accounts for every original cut with one update per merged queue entry.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
+        if pieces != 0 {
+            on_taken(arena, pieces);
         }
     }
 }
@@ -3641,8 +3645,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-    let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.taken_many(arena, number, pieces));
+    let (generation, small_min, small_max, needs_sort) = take_all(number, &mut queued, &mut sc);
+    // Every touched stripe receives the same submission number; this
+    // bookkeeping is independent of copy order and remains under the lock.
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
@@ -3657,6 +3663,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    // The captured queues now belong exclusively to this submission.
+    // Sorting here leaves title writer threads free to announce new data.
+    if needs_sort {
+        queued.sort_unstable_by_key(|q| q.seq);
+    }
     let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
@@ -4521,6 +4532,17 @@ mod tests {
     }
 
     #[test]
+    fn indexed_card_ranges_match_linear_overlap_for_large_sets() {
+        let ranges: Vec<_> = (0..64).map(|i| (i * 32 + 8, i * 32 + 16)).collect();
+        for start in 0..2100usize {
+            for len in [0usize, 1, 8, 16, 64] {
+                let expected = len != 0 && ranges.iter().any(|&(a, b)| a < start + len && b > start);
+                assert_eq!(touches_card_ranges(start as u64, len as u64, &ranges), expected);
+            }
+        }
+    }
+
+    #[test]
     fn mapped_first_fill_tracks_submissions_before_heap_publication() {
         let heap = OnceLock::new();
         assert!(!track_heap_cuts(false, &heap));
@@ -4734,13 +4756,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, pieces| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(waiting[i] >= pieces, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= pieces;
+                    taken_per_arena[i] += pieces;
                 }
-                None => taken_none += 1,
+                None => taken_none += pieces,
             },
         );
         assert_eq!(waiting, [0, 0]);

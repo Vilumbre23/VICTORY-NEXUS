@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -41,11 +41,9 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
     let bound = bound();
     let mut on_slow = Some(on_slow);
     loop {
-        let slice = if mode == Mode::Watchdog {
-            1000
-        } else {
-            INFINITE
-        };
+        // Report also needs finite slices, otherwise it never reports
+        // a stuck fence or detects removal until the fence signals.
+        let slice = 1000;
         // SAFETY: the caller owns this event for the duration of the wait.
         let result = unsafe { WaitForSingleObject(event, slice) };
         if result == WAIT_OBJECT_0 {
@@ -70,7 +68,7 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
             ));
         }
         let elapsed = start.elapsed();
-        if bound.is_some_and(|bound| elapsed >= bound) {
+        if mode == Mode::Watchdog && bound.is_some_and(|bound| elapsed >= bound) {
             let context = format!(
                 "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
                 elapsed.as_secs(),
@@ -83,6 +81,7 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         if elapsed >= Duration::from_secs(5)
             && let Some(on_slow) = on_slow.take()
         {
+            tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait still pending");
             on_slow();
         }
     }

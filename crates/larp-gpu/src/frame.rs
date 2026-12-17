@@ -44,22 +44,32 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
-fn sleep_then_spin(wait: Duration) {
-    if wait.is_zero() {
-        return;
-    }
-    let Some(deadline) = Instant::now().checked_add(wait) else {
-        return;
-    };
-    let (coarse, _) = sleep_spin_split(wait);
+/// Absolute deadline, adapted from VODKA 0.7.7. Do not sleep again
+/// for time that elapsed between planning a frame wait and reaching it.
+fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> Duration {
+    let began = now();
+    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        sleep(coarse);
     }
-    while Instant::now() < deadline {
-        std::hint::spin_loop();
+    let mut end = began;
+    if end < deadline {
+        end = now();
+        while end < deadline {
+            std::hint::spin_loop();
+            end = now();
+        }
     }
+    end.saturating_duration_since(began)
+}
+
+fn wait_from(observed: Instant, wait: Duration) -> Duration {
+    if wait.is_zero() {
+        return Duration::ZERO;
+    }
+    observed.checked_add(wait).map_or(Duration::ZERO, |deadline| {
+        wait_until(deadline, Instant::now, std::thread::sleep)
+    })
 }
 
 struct Clock {
@@ -125,6 +135,18 @@ impl FrameClock {
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
 
+    // Repeated display commits often repeat the same interval. Restarting
+    // the clock on each of them discards the current phase and can insert
+    // an extra wait even though the cap has not changed.
+    fn configure_interval(&mut self, interval: Duration) -> bool {
+        if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
+            self.restart(interval);
+            true
+        } else {
+            false
+        }
+    }
+
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
@@ -153,19 +175,15 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = {
+    let (interval, changed) = {
         let mut clock = clock();
         let interval = clock.effective_interval_us(length, current());
-        clock.restart(interval);
-        interval
+        (interval, clock.configure_interval(interval))
     };
-    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
+    if changed {
+        tracing::info!(?interval, asked_us = length, "frame interval: changed by the title");
+    }
     S_OK
-}
-
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().timer.as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 // The title can request 16,667 us even with a higher frame_rate override.
@@ -216,22 +234,37 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration, u64, Instant) {
     let mut clock = clock();
     let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let observed = Instant::now();
+    let elapsed = observed.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let previous = last(kind).load(Ordering::Relaxed);
+    let tick = c.first.saturating_add(u64::try_from(elapsed / interval + 1).unwrap_or(u64::MAX))
+        .max(previous.saturating_add(1));
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        Duration::from_nanos(u64::try_from(at.saturating_sub(elapsed)).unwrap_or(u64::MAX)),
+        c.interval,
+        previous,
+        observed,
     )
+}
+
+// Only a blocking wait may consume a missed tick immediately. Polls
+// retain their timeout contract and never borrow the blocking shortcut.
+fn catch_up_tick(tick: u64, wait: Duration, limit: Duration, last: u64, poll: bool) -> (u64, Duration) {
+    if !poll && limit >= wait && tick > last.saturating_add(1) {
+        (tick - 1, Duration::ZERO)
+    } else {
+        (tick, wait)
+    }
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -249,10 +282,12 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    // Use one clock snapshot for the tick, interval and last observed
+    // event. A concurrent FPS setting must not classify this old tick
+    // using a different interval.
+    let (tick, wait, interval, previous, observed) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < clock_interval();
+    let poll = limit < interval;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -263,30 +298,24 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
+    let (tick, wait) = catch_up_tick(tick, wait, limit, previous, poll);
     #[cfg(feature = "replay")]
     let wait = diagnostic_wait(unpaced(), !poll, wait);
-    let wait_us = wait.min(limit).as_micros() as u64;
-    crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    let blocked = wait_from(observed, wait.min(limit));
     let hr = if wait > limit {
-        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    let wait_us = blocked.as_micros() as u64;
+    crate::framewaits::slept(wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, wait_us);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -369,10 +398,47 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        sleep_then_spin(Duration::ZERO);
+        assert_eq!(wait_from(t0, Duration::ZERO), Duration::ZERO);
         assert!(t0.elapsed() < Duration::from_millis(5));
 
-        sleep_then_spin(Duration::MAX);
+        assert_eq!(wait_from(t0, Duration::MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn nexus_absolute_deadline_does_not_repeat_sleep_after_preemption() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(16);
+        assert_eq!(wait_until(deadline, || start + Duration::from_millis(20), |_| panic!("late wait must not sleep")), Duration::ZERO);
+        let time = std::cell::Cell::new(start + Duration::from_millis(10));
+        let blocked = wait_until(deadline, || time.get(), |coarse| {
+            assert_eq!(coarse, Duration::from_micros(4500));
+            time.set(deadline + Duration::from_millis(1));
+        });
+        assert_eq!(blocked, Duration::from_millis(7));
+    }
+
+    #[test]
+    fn nexus_missed_tick_catchup_never_changes_poll_or_short_timeout() {
+        let wait = Duration::from_millis(5);
+        assert_eq!(catch_up_tick(9, wait, SIXTIETH, 5, false), (8, Duration::ZERO));
+        assert_eq!(catch_up_tick(9, wait, wait, 5, true), (9, wait));
+        assert_eq!(catch_up_tick(9, wait, Duration::from_millis(1), 5, false), (9, wait));
+        assert_eq!(catch_up_tick(9, wait, SIXTIETH, 8, false), (9, wait));
+    }
+
+    #[test]
+    fn nexus_repeated_interval_preserves_clock_phase() {
+        let mut clock = FrameClock::default();
+        let start = Instant::now() - Duration::from_millis(100);
+        clock.timer = Some(Clock { start, interval: SIXTIETH, first: 7 });
+        assert!(!clock.configure_interval(SIXTIETH));
+        let unchanged = clock.timer.as_ref().unwrap();
+        assert_eq!(unchanged.start, start);
+        assert_eq!(unchanged.first, 7);
+        assert!(clock.configure_interval(Duration::from_millis(25)));
+        let changed = clock.timer.as_ref().unwrap();
+        assert!(changed.start > start);
+        assert_eq!(changed.interval, Duration::from_millis(25));
     }
 
     #[test]

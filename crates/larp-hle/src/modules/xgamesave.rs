@@ -86,13 +86,19 @@ pub(super) fn flush_on_console_event() {
 /// A stalled writer can leave a .new directory. The previous committed
 /// version stays readable until the atomic rename publishes its replacement.
 pub(crate) fn shutdown() {
-    const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-    if !SAVES.shutdown(GRACE) {
+    let grace = std::env::var("LARP_SAVE_GRACE_SECONDS").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|seconds| std::time::Duration::from_secs(seconds.clamp(3, 30)))
+        .unwrap_or(std::time::Duration::from_secs(3));
+    if !SAVES.shutdown(grace) {
         tracing::warn!(
             operation = "shutdown",
             category = "commit_timeout",
+            grace_ms = grace.as_millis() as u64,
             "game save: shutdown grace expired, pending updates may be lost"
         );
+    } else {
+        tracing::info!("game save: shutdown drain completed");
     }
 }
 

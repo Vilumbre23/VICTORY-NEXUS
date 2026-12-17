@@ -520,7 +520,19 @@ fn drain_held(all: bool) {
                     Some(_) => None,
                 };
                 match held.pop_front().expect("the queue holds the entry just checked") {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => {
+                        if all {
+                            let current = crate::fence::value(fence.as_this());
+                            if current < value {
+                                static FORCED: AtomicU64 = AtomicU64::new(0);
+                                let count = FORCED.fetch_add(1, Ordering::Relaxed) + 1;
+                                if count.is_power_of_two() {
+                                    tracing::warn!(count, queue = format_args!("{q:#x}"), current, required = value,
+                                        "NEXUS present: forced an unmet title fence");
+                                }
+                            }
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
@@ -1140,6 +1152,27 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    // One optional, non-forced retry for CPU gate words. No queue,
+    // submission or watcher mutex is held while giving the producer a
+    // scheduling opportunity. Retain the existing liveness fallback.
+    static RETRY_GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RETRY_GATE.get_or_init(|| std::env::var_os("LARP_NEXUS_GATE_RETRY").is_some_and(|v| v == "1"))
+        && WAITING_LEN.load(Ordering::Acquire) != 0
+    {
+        // A title fence can be signalled by another queue just as a CPU
+        // gate can be written by a job. Give both one non-forced retry.
+        // Never hold a queue lock across the scheduling opportunity.
+        let at_value = *lock(&STANDS_AT_VALUE.0);
+        std::thread::yield_now();
+        release_held(false, Releaser::Present);
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            static RECOVERED: AtomicU64 = AtomicU64::new(0);
+            let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::info!(count, at_value, "NEXUS present: queues drained after non-forced gate retry");
+            }
+        }
+    }
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let total_draws = crate::draw::drawn();

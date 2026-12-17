@@ -98,6 +98,17 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
+    // NEXUS scheduling and shutdown controls never change a PSO's description.
+    "LARP_NEXUS_PREWARM_INDIRECT",
+    "LARP_NEXUS_PREWARM_SHARPEN",
+    "LARP_NEXUS_PREWARM_DLSS",
+    "LARP_NEXUS_GATE_RETRY",
+    "LARP_NEXUS_DRAWN_FREE_MB",
+    "LARP_NEXUS_UNSEEN_FREE_MB",
+    "LARP_NEXUS_RECHECK_PRELOAD",
+    "LARP_NEXUS_TRIM_UNUSED",
+    "LARP_SUSPEND_GRACE_SECONDS",
+    "LARP_SAVE_GRACE_SECONDS",
     // How a submission is split for the queue (`host::sendprep`).
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
@@ -919,6 +930,17 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    #[test]
+    fn nexus_runtime_controls_do_not_invalidate_manifest() {
+        for key in ["LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_PREWARM_SHARPEN", "LARP_NEXUS_PREWARM_DLSS", "LARP_NEXUS_GATE_RETRY",
+            "LARP_SUSPEND_GRACE_SECONDS", "LARP_SAVE_GRACE_SECONDS",
+            "LARP_NEXUS_DRAWN_FREE_MB", "LARP_NEXUS_UNSEEN_FREE_MB", "LARP_NEXUS_RECHECK_PRELOAD", "LARP_NEXUS_TRIM_UNUSED"] {
+            assert!(!affects_blobs(OsStr::new(key)));
+        }
+        assert!(affects_blobs(OsStr::new("LARP_NEXUS_GATE_RETRY_UNKNOWN")));
+        assert!(affects_blobs(OsStr::new("LARP_MODS_DIR")));
     }
 
     #[test]

@@ -250,9 +250,16 @@ impl Shader {
         })
     }
 
-    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
+    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache within the warm-byte budget. `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        self.dxil_bytes_with_limit(quad, fallback, &reload_dxil, || {
+            // Only evaluated after a cold disk reload, not on every PSO.
+            if make::avail_memory_headroom().is_some_and(|(commit, ram)| commit.min(ram) >= (3u64 << 30)) {
+                256 << 20
+            } else {
+                0
+            }
+        })
     }
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
@@ -263,15 +270,31 @@ impl Shader {
         }
         self.dxil_bytes(quad, fallback)
     }
+    #[cfg(test)]
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        self.dxil_bytes_with_limit(quad, fallback, reload, || 0)
+    }
+    fn dxil_bytes_with_limit(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>, limit: impl FnOnce() -> u64) -> Option<Arc<[u8]>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
-        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let mut resident = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = resident.as_ref() {
             return Some(Arc::clone(bytes));
         }
         if t.replaced || self.container.is_empty() {
             return None;
         }
-        reload(&self.container, quad)
+        // Serialize only this shader's cold reload. Reuse the ordinary
+        // sheddable slot within the global warm-byte budget, so no weak
+        // slice allocation remains after the next maintenance pass.
+        let bytes = reload(&self.container, quad)?;
+        let len = bytes.len() as u64;
+        let limit = limit();
+        if len != 0 && KEPT[3].fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&end| end <= limit)).is_ok() {
+            KEPT[2].fetch_add(1, Relaxed);
+            *resident = Some(Arc::clone(&bytes));
+        }
+        Some(bytes)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
@@ -601,7 +624,13 @@ fn shed_slot(
     if probe(container, quad).as_deref() != Some(&held[..]) {
         return None;
     }
-    let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut slot = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+    // The disk comparison was outside this lock. A concurrent shed/reload
+    // may have installed a different allocation in the meantime.
+    if !slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &held)) {
+        return None;
+    }
+    let taken = slot.take()?;
     let len = taken.len() as u64;
     KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
@@ -961,6 +990,29 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Indirect geometry gets a shared, bounded grace period for an already
+/// requested asynchronous PSO. Do not run it with a substituted pipeline.
+pub(crate) fn indirect_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    let made = make::ready_indirect(p);
+    if made.is_none() {
+        // Distinguish pending from a terminal shader/PSO refusal in Release.
+        // Bound this evidence by pipeline identity, not by draw count.
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 64 && seen.insert(p.key().to_owned()) {
+            drop(seen);
+            tracing::warn!(key = %p.key(), reason = make::indirect_missing_reason(p), "NEXUS indirect pipeline unavailable");
+            #[cfg(feature = "diagnostics")]
+            tracing::debug!(key = %p.key(), detail = ?make::missing(p), "NEXUS indirect pipeline diagnostic");
+        }
+    }
+    made
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
@@ -1364,7 +1416,7 @@ pub(crate) fn startup_active() -> bool {
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
-pub use make::with_render_phase_preloads;
+pub use make::{prepare_recorded_pipelines, with_render_phase_preloads};
 
 #[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {
@@ -1679,6 +1731,43 @@ mod shed_tests {
         assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }
+    #[test]
+    fn cold_reload_can_be_reused_and_shed_again_within_budget() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"reuse", Some(translated(vec![1, 2], false)), None);
+        let probe = |_: &[u8], _: bool| Some(vec![1, 2]);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(2));
+        let calls = std::cell::Cell::new(0);
+        let reload = |_: &[u8], _: bool| {
+            calls.set(calls.get() + 1);
+            Some(Arc::from(&[1u8, 2][..]))
+        };
+        let limit = kept()[3] + 2;
+        let a = s.dxil_bytes_with_limit(false, false, &reload, || limit).unwrap();
+        let b = s.dxil_bytes_with_limit(false, false, &reload, || limit).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(calls.get(), 1);
+        drop(a);
+        drop(b);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(2));
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_disk_probe_cannot_evict_a_newly_reloaded_slot() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"race", Some(translated(vec![1, 2], false)), None);
+        let old_probe = |_: &[u8], _: bool| {
+            assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
+            let limit = kept()[3] + 2;
+            assert!(s.dxil_bytes_with_limit(false, false, &|_, _| Some(Arc::from(&[1u8, 2][..])), || limit).is_some());
+            Some(vec![1, 2])
+        };
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &old_probe), None);
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
+        rebalance(s.translated().unwrap());
+    }
+
     #[test]
     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());

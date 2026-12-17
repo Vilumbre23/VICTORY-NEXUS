@@ -404,10 +404,10 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    used: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
-    copy: Mutex<Option<ID3D12Resource>>,
+    copies: [Mutex<Option<ID3D12Resource>>; (VIEWS / 2) as usize],
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -419,6 +419,51 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+/// Compile the selected sharpening PSO when the real upscaler context
+/// supplies its HDR flags. No texture, command list or title resource
+/// is touched here; the first dispatch still validates its actual output.
+pub(crate) fn prewarm_context(hdr: bool) {
+    if strength() <= 0.0 || GIVEN_UP.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mode = mode();
+    let started = std::time::Instant::now();
+    let ready = pass(&host.device).and_then(|pass| pass.pipeline(&host.device, mode, hdr)).is_some();
+    tracing::info!(ready, hdr, mode = mode.label(), ms = started.elapsed().as_secs_f64() * 1000.0,
+        "NEXUS DLSS sharpening context preparation");
+}
+
+// Each lease owns a scratch texture and two shader-visible descriptors.
+// A command list keeps the lease until its GPU work completes or it is
+// abandoned. A wrapped CPU frame counter is not a GPU completion fence.
+struct SlotLease<'a> {
+    used: &'a AtomicU32,
+    index: u32,
+}
+
+fn claim_slot(used: &AtomicU32) -> Option<SlotLease<'_>> {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel};
+    let mut bits = used.load(Acquire);
+    loop {
+        let free = !bits;
+        if free == 0 {
+            return None;
+        }
+        let index = free.trailing_zeros();
+        match used.compare_exchange_weak(bits, bits | (1u32 << index), AcqRel, Acquire) {
+            Ok(_) => return Some(SlotLease { used, index }),
+            Err(current) => bits = current,
+        }
+    }
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_and(!(1u32 << self.index), std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Pass {
@@ -474,10 +519,10 @@ impl Pass {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                used: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()],
-                copy: Mutex::new(None),
+                copies: std::array::from_fn(|_| Mutex::new(None)),
             })
         }
     }
@@ -531,8 +576,15 @@ impl Pass {
     }
 
     /// Our scratch UAV texture matching `desc`'s size and format.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
-        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+    fn copy(&self, index: u32, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
+        // Check the actual output even on a scratch cache hit: a texture
+        // array or multisampled output can share width, height and format.
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0
+        {
+            return None;
+        }
+        let mut copy = self.copies[index as usize].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
@@ -540,8 +592,10 @@ impl Pass {
                 return Some(c.clone());
             }
         }
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
-            give_up(format!("the output is no plain 2D texture ({desc:?})"));
+        // A lease owns this slot exclusively. Retire its incompatible
+        // texture before allocating a replacement, not after the peak.
+        *copy = None;
+        if crate::cardmem::fresh_figures().is_some_and(|m| m.budget.saturating_sub(m.used) < (512u64 << 20)) {
             return None;
         }
         if !usable(device, desc.Format) {
@@ -572,7 +626,15 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a scratch target ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                // Allocation pressure can be temporary. Keep existing
+                // pipelines usable and retry a later frame, without
+                // logging continuously or redirecting this frame.
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let count = FAILED.fetch_add(1, Relaxed) + 1;
+                if count.is_power_of_two() {
+                    tracing::warn!(count, width = desc.Width, height = desc.Height, format = desc.Format.0,
+                        ?result, "sharpening: scratch allocation failed; using direct DLSS output");
+                }
                 return None;
             }
         };
@@ -611,7 +673,7 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// on the title's output texture. Returns the scratch texture paired with the
 /// captured strength and filter mode so `record_from` always runs with the
 /// exact pipeline validated here.
-pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3D12Resource, f32, Mode)> {
+pub(crate) fn prepare_dlss_target(list: &HostList, output: *mut c_void, hdr: bool) -> Option<(ID3D12Resource, f32, Mode, u32)> {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -626,7 +688,18 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     let _pipeline = pass.pipeline(&host.device, mode, hdr)?;
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    pass.copy(&host.device, &desc, mode, hdr).map(|src| (src, strength, mode))
+    let Some(lease) = claim_slot(&pass.used) else {
+        static FULL: AtomicBool = AtomicBool::new(false);
+        if !FULL.swap(true, Relaxed) {
+            tracing::warn!("sharpening: all scratch slots busy; evaluating DLSS directly into title output");
+        }
+        // Never redirect DLSS to scratch unless we can finish sharpening.
+        return None;
+    };
+    let index = lease.index;
+    let src = pass.copy(index, &host.device, &desc, mode, hdr)?;
+    list.hold(Box::new(lease));
+    Some((src, strength, mode, index * 2))
 }
 
 /// Runs RCAS or CAS sharpening reading directly from `src` (which DLSS just
@@ -640,10 +713,10 @@ pub(crate) fn record_from(
     hdr: bool,
     strength: f32,
     mode: Mode,
+    slot: u32,
 ) {
-    if GIVEN_UP.get().is_some() {
-        return;
-    }
+    // The caller already reserved a slot and validated the pipeline. Do
+    // not abandon an already redirected output if another context failed.
     // SAFETY: the host texture of the title's output, alive through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
@@ -653,7 +726,6 @@ pub(crate) fn record_from(
     let desc = unsafe { output.GetDesc() };
     let (width, height) = (desc.Width as u32, desc.Height);
     let params = Params { width, height, strength, _pad: 0 };
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     #[cfg(feature = "replay")]
     let live = if mode == Mode::Rcas && hdr && !rcas_tile_enabled() {
         replay::live(pass, &host.device, pipeline)
@@ -1607,5 +1679,25 @@ mod tests {
             let _ = CloseHandle(event);
             assert!(ran_hdr_f32 && ran_hdr_f16, "mandatory HDR float formats must be tested on D3D12");
         }
+    }
+}
+
+#[cfg(test)]
+mod nexus_slot_tests {
+    use super::*;
+
+    #[test]
+    fn nexus_sharpen_slots_remain_exclusive_until_lease_drop() {
+        let used = AtomicU32::new(0);
+        let mut leases: Vec<_> = (0..32).map(|_| claim_slot(&used).unwrap()).collect();
+        assert!(claim_slot(&used).is_none());
+        let index = leases[7].index;
+        drop(leases.swap_remove(7));
+        let again = claim_slot(&used).unwrap();
+        assert_eq!(again.index, index);
+        assert!(claim_slot(&used).is_none());
+        drop(again);
+        drop(leases);
+        assert_eq!(used.load(Relaxed), 0);
     }
 }

@@ -430,6 +430,21 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+/// Warm the exact descriptions recorded by earlier game runs, without
+/// starting the title or mounting its storage.
+pub fn prepare_recorded_pipelines(path: PathBuf) -> Result<()> {
+    anyhow::ensure!(path.is_dir(), "game directory does not exist: {}", path.display());
+    anyhow::ensure!(path.join("MicrosoftGame.config").is_file(), "game directory has no MicrosoftGame.config");
+    anyhow::ensure!(!std::env::var_os("LARP_WARP").is_some_and(|v| v == "1"), "recorded pipeline preparation requires the gameplay hardware adapter");
+    let cfg = larp_core::Config::load()?;
+    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &[path]));
+    let cache_dir = cfg.cache_subdir("shaders")?;
+    d3d12x::use_shader_cache(cache_dir);
+    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    d3d12x::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
+    larp_gpu::pipeline::prepare_recorded_pipelines().map_err(anyhow::Error::msg)
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;

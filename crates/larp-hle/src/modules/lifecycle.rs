@@ -31,6 +31,16 @@ fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
+fn suspend_deadline_for(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds.clamp(1, 30)))
+        .unwrap_or(SUSPEND_DEADLINE)
+}
+
+fn suspend_deadline() -> Duration {
+    suspend_deadline_for(std::env::var("LARP_SUSPEND_GRACE_SECONDS").ok().as_deref())
+}
+
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 pub extern "system" fn RegisterAppStateChangeNotification(
@@ -229,19 +239,17 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
-    // Whoever comes first (the routines or the deadline) runs `then`; the
-    // other waits for it, so the process never ends halfway through.
+    let deadline = suspend_deadline();
+    tracing::info!(routines = suspend.len(), grace_ms = deadline.as_millis() as u64, "title: suspending ({why})");
+    // Exactly one caller owns the entire shutdown, including cache flush.
+    // The other must not terminate the process while that caller is saving.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+        let action = then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(action) = action else { return };
         tracing::info!("title: ending ({how})");
-        if let Some(then) = then.take() {
-            // Suspend routines can submit saves. Drain before relaunch or
-            // termination even when the suspend deadline won the race.
-            drain_saves();
-            then();
-        }
+        drain_saves();
+        action();
         end();
     };
     let late = finish.clone();
@@ -256,7 +264,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        std::thread::sleep(deadline);
         late("did not finish suspending in time");
     });
 }
@@ -354,6 +362,13 @@ mod close_tests {
     const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
 
     #[test]
+    fn nexus_suspend_grace_is_bounded() {
+        for (raw, secs) in [(None, 1), (Some("bad"), 1), (Some("0"), 1), (Some("8"), 8), (Some("900"), 30)] {
+            assert_eq!(suspend_deadline_for(raw), Duration::from_secs(secs));
+        }
+    }
+
+    #[test]
     fn lost_window_suspends_once_and_has_a_deadline() {
         let test = concat!(module_path!(), "::lost_window_suspends_once_and_has_a_deadline")
             .split_once("::")
@@ -383,6 +398,7 @@ mod close_tests {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture"])
                 .env(CHILD, mode)
+                .env_remove("LARP_SUSPEND_GRACE_SECONDS")
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()

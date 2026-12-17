@@ -178,8 +178,9 @@ pub(crate) struct Shadow {
 /// lines for the aliases, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The main copy's width and its physical start in the heap.
     bytes: u64,
+    base: u64,
     /// Where the CPU maps the copy's buffer, when it is in card memory
     /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
     mapped: usize,
@@ -2201,7 +2202,7 @@ impl Shadow {
 
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
-        (self.start + self.len).saturating_sub(address)
+        bounded_shadow_remaining(self.start, self.len, address)
     }
 
     /// Bytes from a title address to the end of the host buffer: a copy in
@@ -2209,8 +2210,8 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
-        (self.start + width).saturating_sub(address)
+        let width = if self.owned { self.len.checked_next_multiple_of(1 << 16).unwrap_or(self.len) } else { self.len };
+        bounded_shadow_remaining(self.start, width, address)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2277,8 +2278,10 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        let len = len.min(self.left(address));
+        if len != 0 {
+            list.defer_refresh(self, address as usize, len as usize, ask);
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2290,8 +2293,8 @@ impl Shadow {
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
-        list.refresh_asked(self, address as usize, len as usize)
+        let len = len.min(self.left(address));
+        len == 0 || list.refresh_asked(self, address as usize, len as usize)
     }
 
     /// Whether the copy's card buffer is the layer's own (memory the GPU
@@ -2316,7 +2319,7 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
+        let len = asked.min(self.left(address));
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
@@ -2359,8 +2362,10 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_exact(self, address as usize, len as usize, ask);
+        let len = len.min(self.left(address));
+        if len != 0 {
+            list.defer_exact(self, address as usize, len as usize, ask);
+        }
     }
 
     /// The host buffer's bytes and its creation flags: what every buffer
@@ -2548,7 +2553,7 @@ impl Shadow {
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
-        let size = len.next_multiple_of(1 << 16);
+        let size = len.checked_next_multiple_of(1 << 16)?.max(1 << 16);
         let host = host()?;
         // `LARP_HEAP_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, announcements written in place (`crate::heapfeed`); else, or
@@ -2557,11 +2562,17 @@ impl Shadow {
         let mapped = crate::heapfeed::direct_wanted()
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
             .flatten();
-        let (buffer, heap, mapped) = match mapped {
-            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+        let (buffer, heap, mapped, base) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize, 0),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
-                (buffer, heap, 0)
+                let pool = crate::hostmem::Pool::FedHeap;
+                match host.uav_buffer_in_heap_at(pool, size, GRID12_SLACK) {
+                    Some((buffer, heap)) => (buffer, heap, 0, GRID12_SLACK),
+                    None => {
+                        let (buffer, heap) = host.uav_buffer_in_heap(pool, size)?;
+                        (buffer, heap, 0, 0)
+                    }
+                }
             }
         };
         // SAFETY: a live buffer.
@@ -2570,7 +2581,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.lines = Some(Lines { heap, bytes: size, base, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
     }
 
@@ -2613,31 +2624,22 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Loose windows carry a heap of their own with the same
-    /// alias lines ([`window_mirror`], issue #266). Any other copy without
-    /// one is a buffer of its own with no heap to place in: its views off
-    /// its elements are left null. Unordered views off an element are not
-    /// made here at all (`crate::descriptor::host` `buffer_uav`).
+    /// Default fed heaps and shared loose windows put the main copy after
+    /// two reserved lines, so even offsets in its first line can use an
+    /// earlier alias without changing any title byte address. Mapped and
+    /// committed fallbacks may still lack a suitable line. Unordered views
+    /// off an element are not made here (`descriptor::host::buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
         if element == 0 {
             return None;
         }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let (from, at, bytes) = element_alias_span(lines.base, lines.bytes, offset, element)?;
+        let k = from >> 16;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2650,7 +2652,7 @@ impl Shadow {
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -6020,29 +6022,59 @@ fn make_window(
     Some(shadow)
 }
 
-/// Spare 64 KiB lines in a window heap for the alias buffers
-/// [`Shadow::on_element`] places: 65,536 % 12 == 4, so lines 0, 1 and 2 put
-/// a stride-12 (`R32G32B32`) view on an element whatever its residue
-/// (issue #266).
+/// Prefix for stride-12 views: 64 KiB modulo 12 is 4, so two preceding
+/// aligned placements cover the other two DWORD-aligned residues.
 const GRID12_SLACK: u64 = 2 * (1 << 16);
 
-/// A window's buffer placed at the start of a host heap of its own, mapped
-/// for the CPU: the window's bytes on 64 KiB plus [`GRID12_SLACK`] spare, so
-/// that [`Shadow::on_element`] can place the 64 KiB-shifted alias buffers a
-/// typed view off the copy's element grid needs (stride-12 `R32G32B32` views
-/// read through them instead of going null). Shaped as
-/// [`Host::shared_buffer`]'s (write-back, CPU-mapped, unordered access) but
-/// placed; falls back to a committed buffer with no alias lines when the
-/// heap, the buffer or its mapping cannot be made.
+// Compute relative bounds without forming a potentially overflowing end
+// address or treating an address before the allocation as inside it.
+fn bounded_shadow_remaining(start: u64, width: u64, address: u64) -> u64 {
+    address.checked_sub(start).map_or(0, |offset| width.saturating_sub(offset))
+}
+
+#[test]
+fn nexus_shadow_remaining_rejects_outside_addresses_without_wrap() {
+    assert_eq!(bounded_shadow_remaining(100, 20, 99), 0);
+    assert_eq!(bounded_shadow_remaining(100, 20, 100), 20);
+    assert_eq!(bounded_shadow_remaining(100, 20, 119), 1);
+    assert_eq!(bounded_shadow_remaining(100, 20, 120), 0);
+    assert_eq!(bounded_shadow_remaining(u64::MAX - 4, 4, u64::MAX - 1), 1);
+}
+
+/// Return heap start, offset within the alias, and alias width. The alias
+/// ends at the main copy's end, never at unallocated or unrelated bytes.
+/// Prefer the main buffer whenever its relative offset is already aligned.
+fn element_alias_span(base: u64, width: u64, offset: u64, element: u64) -> Option<(u64, u64, u64)> {
+    const LINE: u64 = 1 << 16;
+    if element == 0 || offset >= width || !base.is_multiple_of(LINE) {
+        return None;
+    }
+    let physical = base.checked_add(offset)?;
+    let end = base.checked_add(width)?;
+    if offset.is_multiple_of(element) {
+        return Some((base, offset, width));
+    }
+    // All distinct residues recur within at most element lines. Bound by
+    // the physical address too, so malformed input cannot scan unboundedly.
+    let limit = (physical / LINE).min(element - 1);
+    let k = (0..=limit).find(|&k| k * LINE != base && (physical - k * LINE).is_multiple_of(element))?;
+    let from = k * LINE;
+    Some((from, physical - from, end - from))
+}
+
+/// A mapped shared window whose main buffer follows the reserved prefix.
+/// Aliases may begin before the copy; their view offsets point only at the
+/// copy's real bytes. Fallback to the original committed buffer on failure.
 fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Option<Lines>)> {
     let host = host()?;
-    let size = len.next_multiple_of(1 << 16).max(1);
+    let size = len.checked_next_multiple_of(1 << 16)?.max(1 << 16);
+    let heap_size = size.checked_add(GRID12_SLACK)?;
     // SAFETY: plain heap creation on a live device.
     let mut heap: Option<ID3D12Heap> = None;
     let made_heap = unsafe {
         host.device.CreateHeap(
             &D3D12_HEAP_DESC {
-                SizeInBytes: size + GRID12_SLACK,
+                SizeInBytes: heap_size,
                 Properties: D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
                     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -6084,7 +6116,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     // SAFETY: plain creation in a live heap, then mapping of a live buffer.
     let placed = unsafe {
         host.device
-            .CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            .CreatePlacedResource(&heap, GRID12_SLACK, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
             .and_then(|()| {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 b.Map(0, None, Some(&mut data))
@@ -6113,9 +6145,8 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
     let lines = Lines {
         heap,
-        // The copy's own bytes: aliases past them would read the spare
-        // lines, never the copy (as the fed heap's: no undefined bytes).
         bytes: size,
+        base: GRID12_SLACK,
         made: Mutex::new(Vec::new()),
         // Not the fed heap: never written in place by `LARP_HEAP_DIRECT`.
         mapped: 0,
@@ -6932,23 +6963,23 @@ mod taken_memory_tests {
 
     #[test]
     fn element_12_alias_lines_cover_every_window_offset() {
-        // 65,536 % 12 == 4: lines 0, 1 and 2 shift the grid by 0, 4 and 8.
-        assert_eq!(65536 % 12, 4);
-        assert_eq!(GRID12_SLACK, 2 * 65536);
-        for offset in (0..4 << 20).step_by(4) {
-            let line = (0..3u64).find(|&k| k * 65536 <= offset && (offset - k * 65536) % 12 == 0);
-            // Past the spare lines every 4-aligned offset is on some line's grid...
-            if offset >= 2 * 65536 {
-                let line = line.unwrap_or_else(|| panic!("offset {offset:#x} has no 64 KiB alias line"));
-                assert!(line <= 2, "offset {offset:#x} needs line {line}, the heap has 0-2");
-            }
-            // ...and a residue only its own line holds never needs a higher one:
-            // residue 4 is line 1's, residue 8 line 2's, residue 0 line 0's.
-            if offset >= 2 * 65536 {
-                let want = (offset % 12) / 4;
-                assert_eq!(line, Some(want), "offset {offset:#x}");
-            }
+        let width = 4 << 20;
+        for offset in (0..width).step_by(4) {
+            let (from, at, bytes) = element_alias_span(GRID12_SLACK, width, offset, 12).unwrap();
+            assert_eq!(from + at, GRID12_SLACK + offset);
+            assert_eq!(at % 12, 0);
+            assert_eq!(from + bytes, GRID12_SLACK + width);
+            assert_eq!(bytes - at, width - offset);
         }
+        let (from, at, bytes) = element_alias_span(GRID12_SLACK, width, 43_408, 12).unwrap();
+        assert_eq!(from + at, GRID12_SLACK + 43_408);
+        assert_eq!(at % 12, 0);
+        assert_eq!(bytes - at, width - 43_408);
+        assert!(element_alias_span(0, width, 43_408, 12).is_none());
+        assert!(element_alias_span(GRID12_SLACK, width, 1, 12).is_none());
+        assert!(element_alias_span(GRID12_SLACK, width, width, 12).is_none());
+        assert!(element_alias_span(GRID12_SLACK, width, 0, 0).is_none());
+        assert!(element_alias_span(GRID12_SLACK, u64::MAX, 4, 12).is_none());
     }
 }
 

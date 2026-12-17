@@ -3016,11 +3016,14 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    // Increment on each recorded write, even when the usage class stays
+    // the same. Several alias views may independently consume this version.
+    write_version: u64,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, write_version: 0 }
     }
 }
 
@@ -4429,7 +4432,10 @@ impl HeapScatter {
             return;
         }
         // SAFETY: the signal is already on graphics before this wait.
-        if unsafe { self.fence.GetCompletedValue() } < value
+        let Some(completed) = valid_fence_value(unsafe { self.fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering heap scatter"));
+        };
+        if completed < value
             && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
         {
             fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
@@ -4448,7 +4454,7 @@ impl HeapScatter {
             bufs.retain(|b| b.until > finished || b.cap_bytes >= need_bytes);
         }
         drop(bufs);
-        let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
+        let cap = need_bytes.max(256 * 1024).checked_next_multiple_of(256 * 1024)?;
         let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
@@ -4916,6 +4922,8 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    /// Source identity and both write versions after the last alias copy.
+    alias_sources: FastMap<usize, (usize, u64, u64)>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4974,6 +4982,7 @@ impl DeferredRefreshBatch<'_> {
     #[inline]
     pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
         let len = len.min(shadow.left(address)) as usize;
+        if len == 0 { return; }
         let address = address as usize;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if self.deferred.refreshed.insert(key) {
@@ -5019,6 +5028,14 @@ impl Deferred {
 }
 
 impl Deferred {
+    fn alias_copy_needed(&mut self, placed: usize, source: usize, source_version: u64, dest_version: u64) -> bool {
+        self.alias_sources.get(&placed).copied() != Some((source, source_version, dest_version))
+    }
+
+    fn alias_copy_recorded(&mut self, placed: usize, source: usize, source_version: u64, dest_version: u64) {
+        self.alias_sources.insert(placed, (source, source_version, dest_version));
+    }
+
     fn note_gpu_write(&mut self, address: usize, len: usize) {
         let end = address.saturating_add(len);
         if address >= end {
@@ -5050,6 +5067,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            alias_sources,
             writes,
             backs,
             wrote,
@@ -5078,6 +5096,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        alias_sources.reuse();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -5387,8 +5406,35 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+// A removed D3D12 device reports MAX, not a successful GPU completion.
+fn valid_fence_value(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+#[test]
+fn nexus_fence_removal_is_not_successful_completion() {
+    assert_eq!(valid_fence_value(0), Some(0));
+    assert_eq!(valid_fence_value(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(valid_fence_value(u64::MAX), None);
+}
+
+fn landable(mut line: impl ExactSizeIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    let len = line.len();
+    Some(line.position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(len))
+}
+
+#[test]
+fn nexus_relay_never_lands_removed_device_or_out_of_order_flights() {
+    let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+    for (completed, expected) in [
+        ([1, 5], Some(0)), ([2, 4], Some(2)), ([2, 5], Some(4)),
+        ([u64::MAX, 5], None), ([2, u64::MAX], None),
+    ] {
+        assert_eq!(landable(line.iter().copied(), completed), expected);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6554,7 +6600,7 @@ impl SubmitCopies {
             match step {
                 Step::Refresh(shadow, a, len, _) | Step::Exact(shadow, a, len, _) => {
                     let span = self.span(shadow);
-                    let b = *a + *len;
+                    let b = a.saturating_add(*len);
                     span.stale = (span.stale.0.min(*a), span.stale.1.max(b));
                     if matches!(step, Step::Refresh(..)) {
                         span.ask = (span.ask.0.min(*a), span.ask.1.max(b));
@@ -6590,25 +6636,33 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
-    let mut owners = FastMap::default();
     if late {
-        let line = line();
-        copies.snapshot(&line);
-        if planning && !copies.written.is_empty() {
+        copies.snapshot(&line());
+    }
+    for (i, list) in runs.iter().enumerate() {
+        copies.gather(i, &list.deferred().copies);
+    }
+    if planning && !copies.has_run && !copies.items.is_empty() {
+        let mut owners = FastMap::default();
+        // Only refresh planning consumes this map. Ordinary fills and
+        // copies resolve their actual shadows independently. Don't retain
+        // every in-flight shadow for submissions without a candidate.
+        if refresh_late() && copies.items.iter().any(|t| {
+            t.kind == CardKind::Refresh && t.shadow_ptr != 0
+                && touches(&copies.written, t.from, t.to)
+        }) {
+            // Under the submission lock, the relay can only land writes
+            // between snapshots. A vanished owner is a conservative CPU
+            // fallback in plan_card_order, never a new forwarding source.
+            let line = line();
             for item in &line.line {
                 if let Late::Run(flight) = item {
-                    // Closed ranges count as the copy's they came from.
                     for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                         owners.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
                     }
                 }
             }
         }
-    }
-    for (i, list) in runs.iter().enumerate() {
-        copies.gather(i, &list.deferred().copies);
-    }
-    if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
 }
@@ -6621,6 +6675,60 @@ fn plan_cpu_fill(plan: &mut FastMap<usize, Planned>, step: &CardStep) {
     if let Planned::Fill(.., first, from, to) = *entry {
         *entry = Planned::Wait(first, from, to);
     }
+}
+
+// by_copy is sorted by owner, not address. Index larger snapshots by
+// address once so repeated ownership queries don't scan unrelated ranges.
+// Prefix maxima include nested/overlapping intervals, including readback
+// owner zero. Small snapshots still use the original linear path.
+struct CopyRangeIndex<'a> {
+    ranges: &'a [(usize, usize, usize)],
+    // Construct only when an actual overlapping refresh or copy asks for
+    // ownership. Submissions with no such queries need no sorting or allocation.
+    sorted: std::cell::OnceCell<(Vec<(usize, usize, usize)>, Vec<usize>)>,
+}
+
+impl<'a> CopyRangeIndex<'a> {
+    fn new(ranges: &'a [(usize, usize, usize)]) -> Self {
+        Self { ranges, sorted: std::cell::OnceCell::new() }
+    }
+
+    fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, usize)> {
+        let candidates = if from >= to {
+            &self.ranges[..0]
+        } else if self.ranges.len() < 32 {
+            self.ranges
+        } else {
+            let (ordered, max_end) = self.sorted.get_or_init(|| {
+                let mut ordered = self.ranges.to_vec();
+                ordered.sort_unstable_by_key(|&(_, a, b)| (a, b));
+                let mut max_end = Vec::with_capacity(ordered.len());
+                let mut end = 0;
+                for &(_, _, b) in &ordered {
+                    end = end.max(b);
+                    max_end.push(end);
+                }
+                (ordered, max_end)
+            });
+            let start = max_end.partition_point(|&end| end <= from);
+            let end = ordered.partition_point(|&(_, a, _)| a < to);
+            &ordered[start.min(end)..end]
+        };
+        candidates.iter().filter(move |&&(_, a, b)| a < to && from < b)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_copy_range_index_defers_sort_until_nonempty_query() {
+    let ranges: Vec<_> = (0..64).rev().map(|i| (i, i * 4, i * 4 + 4)).collect();
+    let index = CopyRangeIndex::new(&ranges);
+    assert!(index.sorted.get().is_none());
+    assert_eq!(index.overlaps(4, 4).count(), 0);
+    assert!(index.sorted.get().is_none());
+    assert_eq!(index.overlaps(8, 12).copied().collect::<Vec<_>>(), vec![(2, 8, 12)]);
+    assert!(index.sorted.get().is_some());
+    assert_eq!(index.overlaps(12, 16).count(), 1);
 }
 
 /// Which steps the card can do in queue order instead of settling the flights.
@@ -6641,8 +6749,9 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
+    let range_index = CopyRangeIndex::new(by_copy);
     let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
+        let mut owners = range_index.overlaps(from, to).map(|&(o, _, _)| o);
         let first = owners.next()?;
         owners.all(|o| o == first).then_some(first)
     };
@@ -6654,14 +6763,14 @@ fn plan_card_order(
     let mut plan = PLANNED.take();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
+    let mut reads = FastSet::<usize>::default();
+    let mut writes = FastSet::<usize>::default();
+    fn take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
         }
         reads.extend(from.iter().copied());
-        writes.push(to);
+        writes.insert(to);
         true
     }
     for (n, t) in items.iter().enumerate() {
@@ -6703,7 +6812,7 @@ fn plan_card_order(
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if range_index.overlaps(src, src + len).any(|&(o, _, _)| o != key(&source)) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6785,7 +6894,7 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(written, by_copy, mine, from, to) {
+                if !any_written(from, to) || !range_index.overlaps(from, to).any(|&(owner, _, _)| owner != mine) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6805,7 +6914,7 @@ fn plan_card_order(
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if range_index.overlaps(a, b).any(|&(p, _, _)| p != o) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
@@ -7037,6 +7146,9 @@ fn blocked_by_steps(
     if written.is_empty() {
         return None;
     }
+    // Keep one lazy ownership index for this snapshot. The relay may
+    // publish a different snapshot on the next predicate invocation.
+    let owners = CopyRangeIndex::new(by_copy);
     let mut read = None;
     for t in items {
         if t.kind == CardKind::Run {
@@ -7052,7 +7164,8 @@ fn blocked_by_steps(
             CardKind::Fill if !on_card() && overlaps() => Some(16),
             CardKind::Read if t.shadow_ptr == 0 => overlaps().then_some(16),
             CardKind::Read | CardKind::Refresh if (t.kind == CardKind::Read || !on_card())
-                && touches_other(written, by_copy, t.shadow_ptr, t.from, t.to) => Some(17),
+                && overlaps()
+                && owners.overlaps(t.from, t.to).any(|&(owner, _, _)| owner != t.shadow_ptr) => Some(17),
             _ => None,
         };
     }
@@ -7377,8 +7490,33 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let mut last_finished = finished();
+    let mut last_progress = std::time::Instant::now();
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        // A lost notification or dead relay must not leave the submission
+        // thread asleep forever. Never declare the flight landed on timeout.
+        let (next, _) = LINE_LANDED.wait_timeout(line, std::time::Duration::from_secs(1))
+            .unwrap_or_else(|e| e.into_inner());
+        line = next;
+        if done(&line) {
+            break;
+        }
+        let progress = finished();
+        if progress != last_finished {
+            last_finished = progress;
+            last_progress = std::time::Instant::now();
+        }
+        // Do not hold the relay's mutex across a call into the driver.
+        drop(line);
+        let removed = host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
+        line = self::line();
+        if done(&line) {
+            break;
+        }
+        if removed || (finished() == last_finished && last_progress.elapsed() >= std::time::Duration::from_secs(60)) {
+            drop(line);
+            fail(format_args!("relay wait stalled or device removed (reason {why}, finished {progress})"));
+        }
     }
     drop(noted);
     drop(line);
@@ -7437,20 +7575,21 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Scan the existing queue only as far as the first
+                // incomplete flight. No temporary Vec under the relay lock.
+                let fence_of = |l: &Late| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                };
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(line.line.iter().map(fence_of), completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(line.line.first().and_then(fence_of).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8872,7 +9011,11 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering texture and buffer copies"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -10821,7 +10964,12 @@ impl Host {
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] { return false; }
+        let Some(completed) = valid_fence_value(unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering graphics and compute"));
+        };
+        if completed >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -10946,7 +11094,9 @@ impl Host {
             return false;
         }
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = valid_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while checking in-flight GPU work"));
+        };
         latest > floor.max(done)
     }
 
@@ -10959,7 +11109,9 @@ impl Host {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = valid_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while inspecting GPU flights"));
+        };
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -11078,7 +11230,10 @@ impl Host {
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { self.tiles_fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering sparse tile mappings"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -11205,7 +11360,10 @@ impl Host {
         };
         let Some((fence, value)) = mark else { return };
         // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering relay readback"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -11592,9 +11750,10 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        // reserve is relative to len (zero after clear), not capacity.
+        // Asking only for the capacity difference can leave this vector
+        // undersized and grow it in the middle of preparation.
+        lists.reserve(runs.len().saturating_mul(2));
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
@@ -13080,6 +13239,13 @@ impl HostList {
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.uses_versioned::<false>(resource, copy, wanted).0
+    }
+
+    /// Alias reads need the version alongside the use transition. Return
+    /// both under the same lock instead of looking up Named a second time.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uses_versioned<const VERSION: bool>(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> (bool, u64) {
         let write = wanted & WRITE_STATES != 0;
         if write && twin_versioning() {
             // Preserve synchronized depth/twin pairs of unrelated resources;
@@ -13091,13 +13257,17 @@ impl HostList {
         }
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
-        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        // A console write may be illegal for this host format (for example
+        // a depth texture's UAV is its twin). It still changes the source
+        // generation. Only actual reads can use the repeated-use fast path.
+        let cacheable = !write && !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
         let slot = used_lately_slot(copy_ptr);
         if cacheable
             && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
             && self.used_lately_wanted[slot].load(Ordering::Relaxed) == wanted
         {
-            return false;
+            let version = if VERSION { self.alias_write_version(copy) } else { 0 };
+            return (false, version);
         }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -13112,7 +13282,7 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let class = use_class(wanted);
-        let (before, _new) = {
+        let (before, _new, version) = {
             self.mark_dirty(DIRTY_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
@@ -13123,13 +13293,16 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if write {
+                n.write_version = n.write_version.wrapping_add(1);
+            }
             if cacheable {
                 self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
                 self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
             } else {
                 self.used_lately_copy[slot].store(0, Ordering::Relaxed);
             }
-            (before, new)
+            (before, new, if VERSION { n.write_version } else { 0 })
         };
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
@@ -13142,7 +13315,7 @@ impl HostList {
             crate::barriers::used(self, resource as usize, needed, std::panic::Location::caller());
         }
         if before == class {
-            return false;
+            return (false, version);
         }
         self.uses_changed.fetch_add(1, Ordering::Relaxed);
         // (A texture the list names first has no draw of the list that
@@ -13150,7 +13323,7 @@ impl HostList {
         if write && before != 0 {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        (true, version)
     }
 
     /// How often a texture the list names went from another use to one
@@ -13657,7 +13830,7 @@ impl HostList {
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let room = len.checked_next_multiple_of(256)?;
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
@@ -13833,6 +14006,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -13860,6 +14034,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
@@ -13876,6 +14051,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         deferred.note_gpu_write(address, len);
@@ -14022,7 +14198,7 @@ impl HostList {
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(words as u64 * 4, true, 16)?;
+        let (place, gpu, data) = self.scratch_at((words as u64).checked_mul(4)?, true, 16)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
@@ -14040,21 +14216,22 @@ impl HostList {
         let host = host()?;
         self.mark_dirty(DIRTY_SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(align);
+        let len = len.max(1).checked_next_multiple_of(align)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len.next_multiple_of(256))?;
+            let allocated = len.checked_next_multiple_of(256)?;
+            let (buffer, data) = scratch_buffer(host, allocated)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, allocated);
             return Some((place, gpu, data));
         }
         // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
-        let mut at = s.used.next_multiple_of(align);
+        let mut at = s.used.checked_next_multiple_of(align)?;
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len() && at.checked_add(len).is_none_or(|end| end > s.chunks[s.current].1) {
             (s.current, s.used) = (s.current + 1, 0);
             at = 0;
         }
@@ -14070,7 +14247,7 @@ impl HostList {
             at = 0;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        s.used = at + len;
+        s.used = at.checked_add(len)?;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -14252,10 +14429,7 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
+        let alloc = indirect_scratch_capacity(prev, needed)?;
         // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
         // of it before the execution it is for fetches there.
         let host = host()?;
@@ -14285,9 +14459,11 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
+        if size == 0 { return None; }
+        let at = self.deferred().indirect_used.checked_next_multiple_of(4)?;
+        let end = at.checked_add(size)?;
+        let buffer = self.indirect_scratch(end)?;
+        self.deferred().indirect_used = end;
         Some((buffer, at))
     }
 
@@ -14439,6 +14615,24 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// The source's write version survives reads by other alias views.
+    pub(crate) fn alias_write_version(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> u64 {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        self.named.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).map_or(0, |n| n.write_version)
+    }
+
+    /// Refresh each alias independently on first use or a write to either endpoint.
+    pub(crate) fn alias_copy_needed(&self, title: usize, placed: usize, source: usize, source_version: u64, dest_version: u64) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(title);
+        deferred.alias_copy_needed(placed, source, source_version, dest_version)
+    }
+
+    pub(crate) fn alias_copy_recorded(&self, placed: usize, source: usize, source_version: u64, dest_version: u64) {
+        self.deferred().alias_copy_recorded(placed, source, source_version, dest_version);
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -15202,8 +15396,10 @@ fn unfinished_flights() {
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        let result = unsafe { WaitForSingleObject(event, 1000) };
+        if result == windows::Win32::Foundation::WAIT_OBJECT_0 { return; }
+        if result != windows::Win32::Foundation::WAIT_TIMEOUT {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
         }
         // SAFETY: a plain query.
         if let Some(host) = host()
@@ -15233,8 +15429,10 @@ fn wait_card(event: HANDLE, what: &'static str) {
     {
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        let result = unsafe { WaitForSingleObject(event, 10_000) };
+        if result == windows::Win32::Foundation::WAIT_OBJECT_0 { return; }
+        if result != windows::Win32::Foundation::WAIT_TIMEOUT {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
@@ -15243,9 +15441,11 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        let result = unsafe { WaitForSingleObject(event, INFINITE) };
+        if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
+        }
     }
 }
 
@@ -17409,11 +17609,22 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_at(pool, size, 0)
+    }
+
+    /// Reserve an aligned prefix for alternate typed-buffer grids without
+    /// moving any title address relative to the main buffer.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_heap_at(&self, pool: Pool, size: u64, base: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        if !base.is_multiple_of(1 << 16) {
+            return None;
+        }
+        let heap_size = size.max(1).checked_add(base)?;
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: heap_size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17432,7 +17643,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, base, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -19723,6 +19934,32 @@ mod removal_report_tests {
     }
 
     #[test]
+    fn alias_source_changes_are_local_to_each_view_and_reset() {
+        let mut deferred = Deferred::default();
+        assert!(deferred.alias_copy_needed(1, 10, 0, 0));
+        deferred.alias_copy_recorded(1, 10, 0, 1);
+        assert!(!deferred.alias_copy_needed(1, 10, 0, 1));
+        assert!(deferred.alias_copy_needed(2, 10, 0, 0));
+        deferred.alias_copy_recorded(2, 10, 0, 1);
+        assert!(deferred.alias_copy_needed(1, 20, 0, 1));
+        assert!(!deferred.alias_copy_needed(2, 10, 0, 1));
+        // A destination overwritten by another pass needs its own refresh.
+        assert!(deferred.alias_copy_needed(1, 10, 0, 2));
+        assert!(!deferred.alias_copy_needed(2, 10, 0, 1));
+        deferred.alias_copy_recorded(1, 10, 0, 3);
+        assert!(!deferred.alias_copy_needed(1, 10, 0, 3));
+        // A source write must still invalidate each destination separately.
+        assert!(deferred.alias_copy_needed(1, 10, 1, 3));
+        deferred.alias_copy_recorded(1, 10, 1, 4);
+        assert!(!deferred.alias_copy_needed(1, 10, 1, 4));
+        assert!(deferred.alias_copy_needed(2, 10, 1, 1));
+        deferred.clear();
+        assert!(deferred.textures.is_empty());
+        assert!(deferred.alias_sources.is_empty());
+        assert!(deferred.alias_copy_needed(1, 10, 0, 0));
+    }
+
+    #[test]
     fn deferred_gpu_write_ranges_preserve_gaps_and_reset() {
         let mut deferred = Deferred::default();
         for (address, len) in [(40, 8), (12, 4), (8, 4), (10, 2), (24, 0), (32, 12)] {
@@ -19948,4 +20185,44 @@ mod removal_report_tests {
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_copy_range_index_matches_linear_overlap_queries() {
+    for n in [12, 128] {
+        let mut ranges: Vec<_> = (0..n).map(|i| (i % 7, (i * 37) % 257, (i * 37) % 257 + 1 + (i * 13) % 64)).collect();
+        ranges.push((0, 1, 400));
+        ranges.push((4, 8, 12));
+        let index = CopyRangeIndex::new(&ranges);
+        for from in (0..430).step_by(3) {
+            for len in [1, 4, 25, 150] {
+                let to = from + len;
+                let mut expected: Vec<_> = ranges.iter().copied().filter(|&(_, a, b)| a < to && from < b).collect();
+                let mut actual: Vec<_> = index.overlaps(from, to).copied().collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(index.overlaps(5, 5).count(), 0);
+    }
+}
+
+// Align without panicking or wrapping even if a corrupt record requests
+// a huge scratch span. A failed speculative doubling can still use the
+// exact required capacity when that capacity is representable.
+fn indirect_scratch_capacity(previous: u64, required: u64) -> Option<u64> {
+    const ALIGN: u64 = 64 << 10;
+    let exact = required.max(ALIGN).checked_next_multiple_of(ALIGN)?;
+    Some(previous.checked_mul(2).and_then(|n| n.max(exact).checked_next_multiple_of(ALIGN)).unwrap_or(exact))
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_indirect_scratch_capacity_does_not_wrap() {
+    assert_eq!(indirect_scratch_capacity(0, 1), Some(65536));
+    assert_eq!(indirect_scratch_capacity(65536, 65537), Some(131072));
+    assert_eq!(indirect_scratch_capacity(u64::MAX, 65537), Some(131072));
+    assert_eq!(indirect_scratch_capacity(0, u64::MAX), None);
 }

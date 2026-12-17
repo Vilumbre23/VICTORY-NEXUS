@@ -260,6 +260,15 @@ pub(crate) fn root_made(stage: &str, hash: &str) {
     t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default()
         [usize::from(why).min(REASONS - 1)] += 1;
 }
+// Keep the per-thread scratch capacity after reporting a stage. Do not
+// replace entries if a nested diagnostic populated the slot meanwhile.
+fn recycle_stage_vec<T>(slot: &mut Vec<T>, mut used: Vec<T>) {
+    used.clear();
+    if slot.is_empty() && slot.capacity() < used.capacity() {
+        *slot = used;
+    }
+}
+
 /// Stage binds counted, for the line's denominator.
 static BINDS: AtomicU64 = AtomicU64::new(0);
 
@@ -272,8 +281,8 @@ pub(crate) fn end(stage: &str, hash: &str) {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         *t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default() += mismatched;
     }
-    let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
-    if !buffers.is_empty() {
+    if !BUFFER_STAGE.with_borrow(Vec::is_empty) {
+        let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
         let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         let t = t.get_or_insert_with(Totals::default);
         let counts = t.programs.entry(format!("{stage} {hash}")).or_default();
@@ -287,11 +296,12 @@ pub(crate) fn end(stage: &str, hash: &str) {
         for (why, hit) in any.into_iter().enumerate() {
             t.binds[why] += u64::from(hit);
         }
+        BUFFER_STAGE.with_borrow_mut(|slot| recycle_stage_vec(slot, buffers));
     }
-    let seen = STAGE.with_borrow_mut(std::mem::take);
-    if seen.is_empty() {
+    if STAGE.with_borrow(Vec::is_empty) {
         return;
     }
+    let seen = STAGE.with_borrow_mut(std::mem::take);
     const LOGGED: u64 = 64;
     const LOGGED_EACH: u64 = 3;
     let program = format!("{stage} {hash}");
@@ -304,12 +314,17 @@ pub(crate) fn end(stage: &str, hash: &str) {
         counts[why] += 1;
         any[why] = true;
     }
+    let mut logged_each = if t.logged < LOGGED {
+        t.logged_by.get(&program).copied().unwrap_or(0)
+    } else {
+        LOGGED_EACH
+    };
+    let before = logged_each;
     for (why, s) in seen.iter().map(|s| (usize::from(s.why).min(REASONS - 1), s)) {
         t.entries[why] += 1;
-        let each = t.logged_by.entry(program.clone()).or_default();
-        if t.logged < LOGGED && *each < LOGGED_EACH {
+        if t.logged < LOGGED && logged_each < LOGGED_EACH {
             t.logged += 1;
-            *each += 1;
+            logged_each += 1;
             if let View::Placed(_, resource, desc) = &s.view {
                 tracing::warn!(
                     program = %program,
@@ -324,9 +339,13 @@ pub(crate) fn end(stage: &str, hash: &str) {
             }
         }
     }
+    if logged_each != before {
+        t.logged_by.insert(program, logged_each);
+    }
     for (why, hit) in any.into_iter().enumerate() {
         t.binds[why] += u64::from(hit);
     }
+    STAGE.with_borrow_mut(|slot| recycle_stage_vec(slot, seen));
 }
 
 /// The line, per frame (in every report).
@@ -438,4 +457,24 @@ pub(crate) fn line(frames: f64) {
         roots.len(),
         top.join("; "),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recycle_stage_vec;
+
+    #[test]
+    fn stage_scratch_keeps_capacity_but_not_old_entries() {
+        let mut used = Vec::with_capacity(64);
+        used.extend([1u8, 2, 3]);
+        let mut slot = Vec::new();
+        recycle_stage_vec(&mut slot, used);
+        assert!(slot.is_empty());
+        assert!(slot.capacity() >= 64);
+        let mut used = Vec::with_capacity(128);
+        used.push(9);
+        slot.push(7);
+        recycle_stage_vec(&mut slot, used);
+        assert_eq!(slot, [7]);
+    }
 }

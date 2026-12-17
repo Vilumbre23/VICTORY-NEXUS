@@ -579,6 +579,15 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
         .filter(|r| r.0 < r.1)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    // Aliased host views can yield identical page spans. The complete
+    // submission pass already asks singletons, so duplicate spans need
+    // neither another known-view lookup nor a second failed split query.
+    // Keep distinct/overlapping pieces separate: combining them across
+    // reservations would lose the original fallback boundaries.
+    if allow_singletons {
+        pieces.sort_unstable();
+        pieces.dedup();
+    }
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -591,7 +600,9 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
-    pieces.sort_unstable();
+    if !allow_singletons {
+        pieces.sort_unstable();
+    }
     let mut covered = Vec::new();
     let mut i = 0;
     while i < pieces.len() {

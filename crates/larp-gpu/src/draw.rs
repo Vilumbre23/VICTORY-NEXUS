@@ -4131,12 +4131,19 @@ fn root_uav_slot(
     #[cfg(feature = "diagnostics")]
     let had_copy = copy.is_some();
     let shadow = copy.filter(|s| {
-        let flags = s.host_shape().1;
+        let (width, flags) = s.host_shape();
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             once!("root UAV: of a buffer whose host copy shaders cannot write");
             return false;
         }
-        true
+        // A null view must not keep a writable shadow in the slot cache:
+        // otherwise every bind still refreshes it and schedules copy-back.
+        let Some(a) = address else { return false };
+        let offset = s.offset(a);
+        let bias = offset & 15;
+        s.left(a).checked_add(bias)
+            .and_then(|len| crate::descriptor::host::raw_root_elements(offset - bias, len, width))
+            .is_some()
     });
     let index = make(address.zip(shadow.as_deref()))?;
     #[cfg(feature = "diagnostics")]
@@ -6183,7 +6190,7 @@ impl State {
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
                     let bias = offset & 15;
                     let len = s.left(a);
-                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
+                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias, s.host_shape());
                 } else {
                     host.null_raw_uav_at(index);
                 }
@@ -8688,9 +8695,12 @@ impl State {
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, off, u64::from(size));
-                    inc_promoted_table_srv(3);
-                    return Some((slot, 0));
+                    if host.raw_at(slot, &buf, off, u64::from(size)) {
+                        inc_promoted_table_srv(3);
+                        return Some((slot, 0));
+                    }
+                    inc_promoted_table_srv(7);
+                    return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
                 }
                 self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::seq());
                 let key = (heap_key, address, size);
@@ -8702,10 +8712,11 @@ impl State {
                     let buf = buf.to_owned();
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, off, u64::from(size));
-                    self.const_raw_srv.insert(key, slot);
-                    inc_promoted_table_srv(3);
-                    return Some((slot, 0));
+                    if host.raw_at(slot, &buf, off, u64::from(size)) {
+                        self.const_raw_srv.insert(key, slot);
+                        inc_promoted_table_srv(3);
+                        return Some((slot, 0));
+                    }
                 }
                 inc_promoted_table_srv(7);
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
@@ -8736,10 +8747,11 @@ impl State {
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias));
-                    self.fed_table_srv_cache.insert(fed_key, (slot, bias));
-                    inc_promoted_table_srv(1);
-                    return Some((slot, bias));
+                    if host.raw_at_width(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias), copy.host_shape().0) {
+                        self.fed_table_srv_cache.insert(fed_key, (slot, bias));
+                        inc_promoted_table_srv(1);
+                        return Some((slot, bias));
+                    }
                 }
             }
             inc_promoted_table_srv(7);
@@ -8881,8 +8893,9 @@ impl State {
                 let avail = u64::from(len).min(block_left);
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
-                    return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                    if host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias)) {
+                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                    }
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
@@ -8903,13 +8916,15 @@ impl State {
                     let bias = (offset & 15) as u32;
                     if offset >= u64::from(bias) {
                         let slot = self.single(heap_key, host)?;
-                        host.raw_at(
+                        if host.raw_at_width(
                             slot,
                             &shadow.buffer,
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
-                        );
-                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                            shadow.host_shape().0,
+                        ) {
+                            return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                        }
                     }
                 }
             }
@@ -9941,7 +9956,9 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, buffer, 0, width);
+                if !host.raw_at_width(view, buffer, 0, width, width) {
+                    return None;
+                }
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -10195,7 +10212,9 @@ impl State {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    if !host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256)) {
+                        return Entry::unavailable(read, host.title_null());
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -10788,33 +10807,59 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
-        // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return true;
-        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = |what: &str| {
+            // Keep actionable reasons in Release without logging every
+            // rejected draw or unboundedly collecting shader identifiers.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let group = match kind { 0 => 0, 1 => 1, 2 => 2, 10 => 3, _ => 4 };
+            let reason = match what {
+                "arguments outside title buffers" => 0,
+                "count outside title buffers" => 1,
+                "unaligned host argument or count offset" => 2,
+                "not bounded (no clamp, or arguments not 4-byte aligned)" => 3,
+                "no host signature" => 4,
+                "prepare failed" => 5,
+                "resolved host argument or count range outside buffer" => 7,
+                "pipeline explicitly skipped" => 8,
+                "pipeline is a builder" => 9,
+                "no ready host pipeline" => 10,
+                _ => 6,
+            };
+            let bit = 1u64 << (group * 12 + reason);
+            if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::warn!(kind, reason = what, "NEXUS indirect execution rejected");
+            }
+        };
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        // Skip before the argument clamp can mutate the indirect buffer.
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            why("pipeline explicitly skipped");
+            return false;
+        }
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            why("pipeline is a builder");
+            return false;
+        }
+        // (done: nothing of it exists)
+        if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
+        let Some(p) = crate::pipeline::indirect_host_pipeline(self.pipeline as This) else {
+            why("no ready host pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
@@ -10883,6 +10928,15 @@ impl State {
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
+            return false;
+        }
+        // The resolved alias may have a different width from the title
+        // resource. Check the actual host argument and count buffers
+        // before refresh or clamp records any work on this list.
+        if !indirect_span_fits(offset, len, args.host_shape().0)
+            || counter.as_ref().is_some_and(|(s, at)| !indirect_span_fits(s.offset(*at), 4, s.host_shape().0))
+        {
+            setup_failed("resolved host argument or count range outside buffer");
             return false;
         }
         // A dispatch by a program that takes the number of its first group,
@@ -11103,6 +11157,19 @@ impl State {
         }
         true
     }
+}
+
+fn indirect_span_fits(offset: u64, bytes: u64, width: u64) -> bool {
+    offset.checked_add(bytes).is_some_and(|end| end <= width)
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_direct_indirect_validates_resolved_host_span() {
+    assert!(indirect_span_fits(116, 12, 128));
+    assert!(!indirect_span_fits(120, 12, 128));
+    assert!(!indirect_span_fits(u64::MAX - 3, 4, u64::MAX));
+    assert!(indirect_span_fits(124, 4, 128));
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

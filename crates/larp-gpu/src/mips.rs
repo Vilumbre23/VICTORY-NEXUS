@@ -1837,14 +1837,21 @@ unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ro
 /// 0x144ECC6C6: the width and the height shifted right by `first`, `first`
 /// levels fewer).
 fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::Layout> {
+    crate::resource::placed_layout(&shifted_key(key, first)?)
+}
+
+fn shifted_key(key: &[u32; 14], first: u32) -> Option<[u32; 14]> {
     let mut k = *key;
-    let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> (first & 0x3F);
+    let levels = (k[7] >> 16).checked_sub(first)?;
+    if levels == 0 || first >= 32 {
+        return None;
+    }
+    let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> first;
     k[4] = width as u32;
     k[5] = (width >> 32) as u32;
-    k[6] >>= first & 0x1F;
-    let levels = ((k[7] >> 16) as u16).wrapping_sub(first as u16);
-    k[7] = (k[7] & 0xFFFF) | (u32::from(levels) << 16);
-    crate::resource::placed_layout(&k)
+    k[6] >>= first;
+    k[7] = (k[7] & 0xFFFF) | (levels << 16);
+    Some(k)
 }
 
 /// Where the layout puts level `level` of slice `slice` in the range's
@@ -1874,7 +1881,14 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
         return None;
     }
     let (mips, slices) = subresource_grid(hosted.desc());
-    (level - base < mips && slice < slices).then_some(slice * mips + level - base)
+    subresource_index(level - base, slice, mips, slices)
+}
+
+fn subresource_index(level: u32, slice: u32, mips: u32, slices: u32) -> Option<u32> {
+    if level >= mips || slice >= slices {
+        return None;
+    }
+    slice.checked_mul(mips)?.checked_add(level)
 }
 
 /// The footprint of subresource `sub` of a texture of description `d`, its
@@ -1896,7 +1910,11 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
             Some(&mut bytes),
         );
     }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+    if bytes == u64::MAX || bytes == 0 {
+        return None;
+    }
+    let padded = crate::texture::padded_footprint_end(&footprint, rows)?;
+    Some((footprint, rows, row_bytes, bytes.max(padded)))
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -1963,7 +1981,10 @@ fn detile(
     };
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let len = bytes.len() as u64;
-    let end = offset + len;
+    let Some(end) = offset.checked_add(len) else {
+        d.misplaced = true;
+        return d;
+    };
     let whole = offset == 0 && len >= layout.size;
     if !whole && (layout.thick || three_d || layout.desc.samples != 1) {
         d.misplaced = true;
@@ -2001,9 +2022,16 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(start) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            return d;
+        };
+        let Some(end) = start.checked_add(n).filter(|&end| end <= isize::MAX as u64) else {
+            d.misplaced = true;
+            return d;
+        };
+        f.Offset = start;
+        total = end;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
@@ -2043,9 +2071,16 @@ fn detile(
     }
     total = 0;
     for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
+        let Some(start) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            return d;
+        };
+        let Some(end) = start.checked_add(p.6).filter(|&end| end <= isize::MAX as u64) else {
+            d.misplaced = true;
+            return d;
+        };
+        p.3.Offset = start;
+        total = end;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -2063,7 +2098,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(&r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -4454,5 +4489,33 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod nexus_mip_range_tests {
+    use super::*;
+
+    #[test]
+    fn shifted_mip_descriptions_cannot_wrap_level_counts_or_shift_amounts() {
+        let mut key = [0u32; 14];
+        key[4] = 1024;
+        key[6] = 512;
+        key[7] = (10 << 16) | 6;
+        let shifted = shifted_key(&key, 3).unwrap();
+        assert_eq!((shifted[4], shifted[6], shifted[7]), (128, 64, (7 << 16) | 6));
+        assert!(shifted_key(&key, 10).is_none());
+        assert!(shifted_key(&key, 11).is_none());
+        assert!(shifted_key(&key, u32::MAX).is_none());
+        key[7] = 64 << 16;
+        assert!(shifted_key(&key, 32).is_none());
+    }
+
+    #[test]
+    fn subresource_indices_check_slice_and_level_before_arithmetic() {
+        assert_eq!(subresource_index(2, 3, 5, 6), Some(17));
+        assert_eq!(subresource_index(5, 3, 5, 6), None);
+        assert_eq!(subresource_index(0, u32::MAX, 5, 6), None);
+        assert_eq!(subresource_index(1, u32::MAX - 1, 4, u32::MAX), None);
     }
 }
