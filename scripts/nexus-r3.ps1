@@ -17,6 +17,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $root = Split-Path $repo -Parent
+# Serialize Prepare and Play, even if two consoles pass the process check
+# before either has started its native process. Keep the lock file itself.
+$lockPath = Join-Path $root 'nexus-r3-operation.lock'
+try {
+    $operationLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch {
+    throw "Another NEXUS R3 operation is active, or its lock is unavailable: $lockPath"
+}
+try {
 if (Get-Process -Name 'vodka*','larp*','game_scarlett_master','cargo','rustc' -ErrorAction SilentlyContinue) {
     throw 'Close all game and build processes first.'
 }
@@ -162,7 +171,6 @@ if ($Action -eq 'Prepare') {
     }
     # Keep the latest story state before every actual gameplay test.
     $saveRoot = "$root\data\7952987A"
-    $backup = "G:\VICTORY-BACKUPS\NEXUS-R3-PRE-PLAY-$stamp"
     if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
     function SaveManifest([string]$base) {
         $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
@@ -174,19 +182,36 @@ if ($Action -eq 'Prepare') {
             "$( (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash ) $rel"
         } | Sort-Object
     }
-    $before = @(SaveManifest $saveRoot)
-    if (!$before.Count) { throw 'Story data is empty.' }
-    New-Item -ItemType Directory -Path $backup | Out-Null
-    & robocopy $saveRoot "$backup\7952987A" /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
-    if ($LASTEXITCODE -ge 8) { throw 'Story backup failed.' }
-    $after = @(SaveManifest "$backup\7952987A")
-    if ($before.Count -ne $after.Count -or (Compare-Object $before $after)) { throw 'Story backup verification failed.' }
-    $before | Set-Content -LiteralPath "$backup\SHA256-SAVES.txt" -Encoding UTF8
-    Write-Host "Verified story backup: $backup"
+    function BackupStory([string]$label) {
+        $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $backup = "G:\VICTORY-BACKUPS\NEXUS-R3-$label-$backupStamp"
+        $before = @(SaveManifest $saveRoot)
+        if (!$before.Count) { throw 'Story data is empty.' }
+        New-Item -ItemType Directory -Path $backup | Out-Null
+        & robocopy $saveRoot "$backup\7952987A" /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
+        if ($LASTEXITCODE -ge 8) { throw 'Story backup failed.' }
+        $after = @(SaveManifest "$backup\7952987A")
+        $sourceAfter = @(SaveManifest $saveRoot)
+        if ($before.Count -ne $after.Count -or (Compare-Object $before $after) -or
+            $before.Count -ne $sourceAfter.Count -or (Compare-Object $before $sourceAfter)) {
+            throw 'Story backup verification failed or source changed during copying.'
+        }
+        $before | Set-Content -LiteralPath "$backup\SHA256-SAVES.txt" -Encoding UTF8
+        Write-Host "Verified story backup: $backup"
+    }
+    BackupStory 'PRE-PLAY'
     Set-Location $runtime
     $env:LARP_LOG_FILE = "$root\logs\play-R3-$stamp.log"
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
+    if (Get-Process -Name 'vodka*','larp*','game_scarlett_master' -ErrorAction SilentlyContinue) {
+        Write-Warning 'A game or relaunch process remains active; not copying live saves.'
+    } else {
+        BackupStory 'POST-PLAY'
+    }
     Write-Host "Log: $env:LARP_LOG_FILE"
+}
+} finally {
+    $operationLock.Dispose()
 }
