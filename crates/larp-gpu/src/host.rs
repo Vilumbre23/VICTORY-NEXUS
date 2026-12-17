@@ -15393,8 +15393,10 @@ fn unfinished_flights() {
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        let result = unsafe { WaitForSingleObject(event, 1000) };
+        if result == windows::Win32::Foundation::WAIT_OBJECT_0 { return; }
+        if result != windows::Win32::Foundation::WAIT_TIMEOUT {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
         }
         // SAFETY: a plain query.
         if let Some(host) = host()
@@ -15424,8 +15426,10 @@ fn wait_card(event: HANDLE, what: &'static str) {
     {
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        let result = unsafe { WaitForSingleObject(event, 10_000) };
+        if result == windows::Win32::Foundation::WAIT_OBJECT_0 { return; }
+        if result != windows::Win32::Foundation::WAIT_TIMEOUT {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
@@ -15434,9 +15438,11 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        let result = unsafe { WaitForSingleObject(event, INFINITE) };
+        if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            fail(format_args!("card wait for {what} failed ({:#x})", result.0));
+        }
     }
 }
 
