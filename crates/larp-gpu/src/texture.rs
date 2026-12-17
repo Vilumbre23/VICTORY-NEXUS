@@ -160,8 +160,20 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+/// Plans belong to a source/destination pair, not just the placed view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AliasKey {
+    placed: usize,
+    source: usize,
+}
+
+impl AliasKey {
+    fn mentions(self, resource: usize) -> bool {
+        self.placed == resource || self.source == resource
+    }
+}
+
+static THROUGH: Mutex<Option<HashMap<AliasKey, Arc<AliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -182,11 +194,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    if placed == source {
+        return true;
+    }
     let Some(host) = host() else { return false };
+    let key = AliasKey { placed: placed as usize, source: source as usize };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        match map.get(&key) {
             Some(plan) => plan.clone(),
             None => {
                 // SAFETY: live textures.
@@ -202,7 +218,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
                     let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(key, plan.clone());
                     plan
                 } else {
                     // Levels times layers (a volume's slices are one part).
@@ -251,7 +267,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                                 == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                     });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
                         return false;
                     }
                     let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -278,7 +294,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
                     }));
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(key, plan.clone());
                     plan
                 }
             }
@@ -370,6 +386,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    // The staged path must honor the same pending texture transitions
+    // as the direct path before issuing either of its copies.
+    list.flush_pending_barriers();
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -466,10 +485,23 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
+    // Drop retired plans outside the cache lock; releasing their GPU
+    // buffers may enter the driver. A released source invalidates its
+    // plans even while the destination is still alive.
+    let retired = {
+        let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        if let Some(through) = through.as_mut() {
+            let keys: Vec<_> = through.keys().copied().filter(|key| key.mentions(resource)).collect();
+            for key in keys {
+                if let Some(plan) = through.remove(&key) {
+                    retired.push(plan);
+                }
+            }
+        }
+        retired
+    };
+    drop(retired);
 }
 
 /// Diagnostics, since the last line and since the start: uses of a texture
@@ -692,4 +724,23 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod nexus_alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_plans_distinguish_sources_and_invalidate_both_ends() {
+        let a = AliasKey { placed: 1, source: 2 };
+        let b = AliasKey { placed: 1, source: 3 };
+        let mut plans = HashMap::from([(a, 2), (b, 3)]);
+        assert_eq!(plans.get(&a), Some(&2));
+        assert_eq!(plans.get(&b), Some(&3));
+        plans.retain(|key, _| !key.mentions(2));
+        assert!(!plans.contains_key(&a));
+        assert!(plans.contains_key(&b));
+        plans.retain(|key, _| !key.mentions(1));
+        assert!(plans.is_empty());
+    }
 }
