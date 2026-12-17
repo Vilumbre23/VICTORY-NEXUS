@@ -1909,8 +1909,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // The usual submission fits inline. Large batches spill normally;
+    // every slot still owns its Recording until ordered resolution below.
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 16]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1969,6 +1971,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // front of `READY` for workers, waking any idle workers immediately.
         let (first, wake) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
+        // slots retains every ranked recording, even after pending.retain
+        // removes completed work. The raw pointer keys cannot be recycled
+        // for unrelated recordings while this submission drains.
         let ranks = (pending.len() >= 8).then(|| pending_ranks(&pending));
         if let Some(rec) = first {
             run_inline(rec);
