@@ -10788,23 +10788,10 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
-        // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return true;
-        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -10822,9 +10809,12 @@ impl State {
                 "no host signature" => 4,
                 "prepare failed" => 5,
                 "resolved host argument or count range outside buffer" => 7,
+                "pipeline explicitly skipped" => 8,
+                "pipeline is a builder" => 9,
+                "no ready host pipeline" => 10,
                 _ => 6,
             };
-            let bit = 1u64 << (group * 8 + reason);
+            let bit = 1u64 << (group * 12 + reason);
             if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                 tracing::warn!(kind, reason = what, "NEXUS indirect execution rejected");
             }
@@ -10834,7 +10824,23 @@ impl State {
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
         };
+        // Skip before the argument clamp can mutate the indirect buffer.
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            why("pipeline explicitly skipped");
+            return false;
+        }
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            why("pipeline is a builder");
+            return false;
+        }
+        // (done: nothing of it exists)
+        if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            why("no ready host pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
