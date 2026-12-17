@@ -3347,6 +3347,9 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     }
     let start = first.checked_mul(u64::from(element))?.checked_add(offset)?;
     let bytes = u64::from(count) * u64::from(element);
+    // Even a representable start and dword count may describe a span
+    // whose exclusive end wraps u64. Reject it before rebasing the view.
+    start.checked_add(bytes)?;
     if !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
         return None;
     }
@@ -5555,6 +5558,7 @@ mod tests {
         assert_eq!(raw_window(12, 1, 0, 12), Some((4, 0, 8)));
         assert!(raw_window(u64::MAX, 1, 1, 4).is_none());
         assert!(raw_window(0, u64::MAX, 1, 12).is_none());
+        assert!(raw_window(u64::MAX - 3, 0, 1, 4).is_none());
         assert!(raw_window(12, 0, u32::MAX, u32::MAX - 3).is_none());
     }
 
