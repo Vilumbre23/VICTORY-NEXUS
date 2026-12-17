@@ -3016,11 +3016,14 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    // Increment on each recorded write, even when the usage class stays
+    // the same. Several alias views may independently consume this version.
+    write_version: u64,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, write_version: 0 }
     }
 }
 
@@ -4916,8 +4919,8 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
-    /// Last source copied into each alias view in this recording.
-    alias_sources: FastMap<usize, usize>,
+    /// Source identity and its last copied write version for each view.
+    alias_sources: FastMap<usize, (usize, u64)>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -5021,9 +5024,9 @@ impl Deferred {
 }
 
 impl Deferred {
-    fn alias_source_changed(&mut self, placed: usize, source: usize) -> bool {
+    fn alias_source_changed(&mut self, placed: usize, source: usize, version: u64) -> bool {
         self.textures.insert(placed);
-        self.alias_sources.insert(placed, source) != Some(source)
+        self.alias_sources.insert(placed, (source, version)) != Some((source, version))
     }
 
     fn note_gpu_write(&mut self, address: usize, len: usize) {
@@ -13200,6 +13203,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if write {
+                n.write_version = n.write_version.wrapping_add(1);
+            }
             if cacheable {
                 self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
                 self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
@@ -14516,10 +14522,16 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
-    /// An alias view must be populated on its first use and whenever the
-    /// source changes, including A -> B -> A in the same recording.
-    pub(crate) fn alias_source_changed(&self, placed: usize, source: usize) -> bool {
-        self.deferred().alias_source_changed(placed, source)
+    /// The source's write version survives reads by other alias views.
+    pub(crate) fn alias_write_version(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> u64 {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        self.named.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).map_or(0, |n| n.write_version)
+    }
+
+    /// Refresh each alias independently on first use, source change or write.
+    pub(crate) fn alias_source_changed(&self, placed: usize, source: usize, version: u64) -> bool {
+        self.deferred().alias_source_changed(placed, source, version)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -19806,16 +19818,21 @@ mod removal_report_tests {
     #[test]
     fn alias_source_changes_are_local_to_each_view_and_reset() {
         let mut deferred = Deferred::default();
-        assert!(deferred.alias_source_changed(1, 10));
-        assert!(!deferred.alias_source_changed(1, 10));
-        assert!(deferred.alias_source_changed(2, 10));
-        assert!(deferred.alias_source_changed(1, 20));
-        assert!(!deferred.alias_source_changed(2, 10));
-        assert!(deferred.alias_source_changed(1, 10));
+        assert!(deferred.alias_source_changed(1, 10, 0));
+        assert!(!deferred.alias_source_changed(1, 10, 0));
+        assert!(deferred.alias_source_changed(2, 10, 0));
+        assert!(deferred.alias_source_changed(1, 20, 0));
+        assert!(!deferred.alias_source_changed(2, 10, 0));
+        assert!(deferred.alias_source_changed(1, 10, 0));
+        // Reading one alias after a write must not consume the other's update.
+        assert!(deferred.alias_source_changed(1, 10, 1));
+        assert!(deferred.alias_source_changed(2, 10, 1));
+        assert!(!deferred.alias_source_changed(1, 10, 1));
+        assert!(!deferred.alias_source_changed(2, 10, 1));
         deferred.clear();
         assert!(deferred.textures.is_empty());
         assert!(deferred.alias_sources.is_empty());
-        assert!(deferred.alias_source_changed(1, 10));
+        assert!(deferred.alias_source_changed(1, 10, 0));
     }
 
     #[test]
