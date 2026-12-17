@@ -2,7 +2,7 @@
 //! Adapted from iPixzl/larp, a0267cf.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -20,7 +20,7 @@ struct PagingFence {
 /// Keep the resource alive until its fence signals. Record a wait only
 /// once per queue, even across concurrent command list submissions.
 struct Pending {
-    resource: ID3D12Resource,
+    _resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
     // Hold queue references until paging completes; a recycled COM address
@@ -32,15 +32,15 @@ struct Paging {
     /// Fences whose last signal came, for the next enqueue (one fence per
     /// enqueue in flight: the paging queue need not signal them in order).
     free: Vec<PagingFence>,
-    pending: Vec<Pending>,
+    pending: crate::host::FastMap<usize, Pending>,
 }
 
 // VODKA owns one device for the lifetime of the process.
 static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
-static PAGING: Mutex<Paging> = Mutex::new(Paging {
+static PAGING: LazyLock<Mutex<Paging>> = LazyLock::new(|| Mutex::new(Paging {
     free: Vec::new(),
-    pending: Vec::new(),
-});
+    pending: crate::host::FastMap::default(),
+}));
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
 /// without the lock.
@@ -131,12 +131,16 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     f.value = value;
-    p.pending.push(Pending {
-        resource: resource.clone(),
+    // Each newly created texture is enqueued once before publication.
+    let key = resource.as_raw() as usize;
+    let previous = p.pending.insert(key, Pending {
+        _resource: resource.clone(),
         fence: f.fence,
         value,
         waited: Vec::new(),
     });
+    debug_assert!(previous.is_none(), "new texture enqueued twice");
+    drop(previous);
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
@@ -145,24 +149,19 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
 fn prune(p: &mut Paging, retired: &mut Vec<Pending>) {
-    let mut i = 0;
-    while i < p.pending.len() {
+    let Paging { free, pending } = p;
+    for (_, done) in pending.extract_if(|_, e| {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
-        if completed >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
-            // Do not recycle a removed-device fence or one whose next
-            // value would be the removal sentinel.
-            if completed != u64::MAX && done.value < u64::MAX - 1 {
-                p.free.push(PagingFence {
-                    fence: done.fence.clone(),
-                    value: done.value,
-                });
-            }
-            retired.push(done);
-        } else {
-            i += 1;
+        let completed = unsafe { e.fence.GetCompletedValue() };
+        if completed < e.value {
+            return false;
         }
+        if completed != u64::MAX && e.value < u64::MAX - 1 {
+            free.push(PagingFence { fence: e.fence.clone(), value: e.value });
+        }
+        true
+    }) {
+        retired.push(done);
     }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
 }
@@ -187,7 +186,7 @@ fn gate(queue: &ID3D12CommandQueue) {
     let mut p = paging();
     prune(&mut p, &mut retired);
     let mut fallback = Vec::new();
-    for e in &mut p.pending {
+    for e in p.pending.values_mut() {
         if e.waited.iter().any(|q| q.as_raw() as usize == key) {
             continue;
         }
@@ -227,8 +226,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         // query every unrelated paging fence on this frequent path.
         // Enqueue and gate still reclaim completed requests.
         p.pending
-            .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
+            .get(&key)
             .filter(|e| unsafe { e.fence.GetCompletedValue() } < e.value)
             .map(|e| (e.fence.clone(), e.value))
     };
