@@ -1251,8 +1251,11 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+    {
+        // Serialize entry with exit and episode retirement. Otherwise an
+        // earlier waiter can mark a newly active episode as ended.
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
+        IN_WAIT.fetch_add(1, Ordering::Relaxed);
         match episode.as_mut() {
             Some(e) => e.ended = None,
             None => {
@@ -1271,7 +1274,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let startup = recovering_preloads();
-    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
+    let made_here_flag = allow_inline_compile(startup) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1558,6 +1561,22 @@ fn bump(p: &Arc<Pending>) {
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop_any`] passes it over then); whether
 /// it did.
+fn inline_compile_policy(startup: bool, adaptive: bool, warm_mapped: bool) -> bool {
+    startup || !adaptive || warm_mapped
+}
+
+fn allow_inline_compile(startup: bool) -> bool {
+    inline_compile_policy(startup, drivercache::adaptive(), drivercache::warm_mapped())
+}
+
+#[test]
+fn nexus_inline_compile_respects_driver_cache_in_every_wait_path() {
+    assert!(inline_compile_policy(true, true, false));
+    assert!(inline_compile_policy(false, false, false));
+    assert!(inline_compile_policy(false, true, true));
+    assert!(!inline_compile_policy(false, true, false));
+}
+
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
@@ -1673,7 +1692,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.computes() && allow_inline_compile(recovering_preloads()) && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -2797,7 +2816,8 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
+    if !p.slow.load(Ordering::Relaxed) && !p.computes()
+        && allow_inline_compile(recovering_preloads()) && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
