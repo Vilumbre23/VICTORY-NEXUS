@@ -125,6 +125,15 @@ impl FrameClock {
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
 
+    // Repeated display commits often repeat the same interval. Restarting
+    // the clock on each of them discards the current phase and can insert
+    // an extra wait even though the cap has not changed.
+    fn configure_interval(&mut self, interval: Duration) {
+        if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
+            self.restart(interval);
+        }
+    }
+
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
@@ -156,7 +165,7 @@ pub(crate) extern "system" fn set_interval(
     let interval = {
         let mut clock = clock();
         let interval = clock.effective_interval_us(length, current());
-        clock.restart(interval);
+        clock.configure_interval(interval);
         interval
     };
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
@@ -373,6 +382,21 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn nexus_repeated_interval_preserves_clock_phase() {
+        let mut clock = FrameClock::default();
+        let start = Instant::now() - Duration::from_millis(100);
+        clock.timer = Some(Clock { start, interval: SIXTIETH, first: 7 });
+        clock.configure_interval(SIXTIETH);
+        let unchanged = clock.timer.as_ref().unwrap();
+        assert_eq!(unchanged.start, start);
+        assert_eq!(unchanged.first, 7);
+        clock.configure_interval(Duration::from_millis(25));
+        let changed = clock.timer.as_ref().unwrap();
+        assert!(changed.start > start);
+        assert_eq!(changed.interval, Duration::from_millis(25));
     }
 
     #[test]
