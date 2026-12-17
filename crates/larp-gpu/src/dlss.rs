@@ -1441,6 +1441,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
+        create_ms = started.elapsed().as_secs_f64() * 1000.0,
         "DLSS: feature made"
     );
     Some(Feature {
