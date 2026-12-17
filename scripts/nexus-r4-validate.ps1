@@ -22,7 +22,13 @@ try {
     $logs = Join-Path $root ('logs\validation-' + $revision.Substring(0,12) + '-' + $stamp)
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $root 'temp') -Force | Out-Null
+    # Inherited gameplay overrides must not change the regression environment.
+    $overrides = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' })
     foreach ($name in $names) { $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+    foreach ($entry in $overrides) {
+        $old[$entry.Name] = $entry.Value
+        Remove-Item -LiteralPath ('Env:' + $entry.Name)
+    }
     $env:CARGO_TARGET_DIR = Join-Path $root 'build'
     $env:CARGO_BUILD_JOBS = [string]$Jobs
     $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
@@ -51,6 +57,8 @@ try {
         }
         Run-Step 'rustc' 'rustc' @('--version')
         Run-Step 'cargo' 'cargo' @('--version')
+        # Type-check both test targets before the expensive Release link.
+        Run-Step 'test-check' 'cargo' @('check','--release','--locked','-p','larp-gpu','-p','larp-hle','--tests','--target','x86_64-pc-windows-msvc')
         $common = @('test','--release','--locked','--target','x86_64-pc-windows-msvc','--lib')
         foreach ($package in @('larp-gpu','larp-hle')) {
             $argsForTest = $common + @('-p',$package)
