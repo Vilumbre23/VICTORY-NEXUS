@@ -9956,7 +9956,7 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                if !host.raw_at_width(view, buffer, 0, width) {
+                if !host.raw_at_width(view, buffer, 0, width, width) {
                     return None;
                 }
                 self.list_views.insert((heap_key, chunk), view);
