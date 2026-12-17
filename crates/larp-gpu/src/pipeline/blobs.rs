@@ -152,20 +152,27 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    if let Err(e) = save_created_checked() {
+        tracing::warn!(error = %e, "pipeline cache: metadata checkpoint failed; will retry");
+    }
+}
+
+fn save_created_checked() -> std::io::Result<()> {
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => return Err(e),
         _ => {}
     }
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        Some(Err(e)) => return Err(e),
         None => {}
     }
+    Ok(())
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -1262,9 +1269,9 @@ pub(super) fn finish_offline() -> Result<(), String> {
     drop(done.wait_timeout_while(held, Duration::from_secs(120), |_| {
         COUNTS.queue.load(Acquire) > 0
     }).unwrap_or_else(|e| e.into_inner()));
-    save_created();
-    if let Some(Err(e)) = super::manifest::flush() {
-        return Err(format!("offline pipeline manifest could not be saved: {e}"));
+    save_created_checked().map_err(|e| format!("offline pipeline history/manifest could not be saved: {e}"))?;
+    if metadata_pending() {
+        return Err("offline pipeline metadata still pending after checkpoint".into());
     }
     report_cache_reuse("offline recorded");
     let remaining = COUNTS.queue.load(Acquire);
@@ -1289,6 +1296,12 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    let pending = COUNTS.queue.load(Acquire);
+    if pending != 0 {
+        tracing::warn!(pending, "pipeline cache: shutdown writer grace expired");
+    } else {
+        tracing::info!("pipeline cache: shutdown writer queue drained");
+    }
     say("the end");
 }
 
