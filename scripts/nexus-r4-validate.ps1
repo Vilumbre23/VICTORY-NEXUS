@@ -39,7 +39,9 @@ try {
     function Run-Step([string]$Name, [string]$Program, [string[]]$Arguments) {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = $null
-        & $Program @Arguments 2>&1 | Tee-Object -FilePath (Join-Path $logs ($Name + '.log'))
+        # Cargo writes ordinary progress to stderr. Normalize PowerShell 5.1
+        # error records to text while keeping the native exit code authoritative.
+        & $Program @Arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath (Join-Path $logs ($Name + '.log'))
         if ($null -eq $global:LASTEXITCODE -or $global:LASTEXITCODE -ne 0) {
             throw "$Name failed ($global:LASTEXITCODE); logs: $logs"
         }
