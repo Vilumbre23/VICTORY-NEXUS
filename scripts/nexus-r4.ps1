@@ -24,7 +24,7 @@ param(
     [switch]$NoPrewarmDlss,
     [ValidateSet('auto','1','0')][string]$DeferredLists = 'auto',
     [ValidateSet('demand','normal','normal-unthrottled','above')][string]$ThinPriority = 'normal-unthrottled',
-    [ValidateRange(2,8)][int]$ThinWorkers = 6,
+    [ValidateRange(2,8)][int]$ThinWorkers = 8,
     [ValidateSet('all','fast')][string]$ThinCores = 'all',
     [ValidateRange(5,8)][int]$RenderWorkers = 8,
     [ValidateSet('30','40','60')][string]$FrameRate = '60',
