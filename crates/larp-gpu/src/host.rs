@@ -4979,6 +4979,7 @@ impl DeferredRefreshBatch<'_> {
     #[inline]
     pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
         let len = len.min(shadow.left(address)) as usize;
+        if len == 0 { return; }
         let address = address as usize;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if self.deferred.refreshed.insert(key) {
@@ -6585,7 +6586,7 @@ impl SubmitCopies {
             match step {
                 Step::Refresh(shadow, a, len, _) | Step::Exact(shadow, a, len, _) => {
                     let span = self.span(shadow);
-                    let b = *a + *len;
+                    let b = a.saturating_add(*len);
                     span.stale = (span.stale.0.min(*a), span.stale.1.max(b));
                     if matches!(step, Step::Refresh(..)) {
                         span.ask = (span.ask.0.min(*a), span.ask.1.max(b));
@@ -7491,9 +7492,14 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
             last_finished = progress;
             last_progress = std::time::Instant::now();
         }
+        // Do not hold the relay's mutex across a call into the driver.
+        drop(line);
         let removed = host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
-        if removed || last_progress.elapsed() >= std::time::Duration::from_secs(60) {
-            // Failure reporting may inspect the line; release its lock first.
+        line = self::line();
+        if done(&line) {
+            break;
+        }
+        if removed || (finished() == last_finished && last_progress.elapsed() >= std::time::Duration::from_secs(60)) {
             drop(line);
             fail(format_args!("relay wait stalled or device removed (reason {why}, finished {progress})"));
         }
