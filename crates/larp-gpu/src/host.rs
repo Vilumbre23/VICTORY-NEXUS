@@ -7475,8 +7475,28 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let mut last_finished = finished();
+    let mut last_progress = std::time::Instant::now();
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        // A lost notification or dead relay must not leave the submission
+        // thread asleep forever. Never declare the flight landed on timeout.
+        let (next, _) = LINE_LANDED.wait_timeout(line, std::time::Duration::from_secs(1))
+            .unwrap_or_else(|e| e.into_inner());
+        line = next;
+        if done(&line) {
+            break;
+        }
+        let progress = finished();
+        if progress != last_finished {
+            last_finished = progress;
+            last_progress = std::time::Instant::now();
+        }
+        let removed = host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
+        if removed || last_progress.elapsed() >= std::time::Duration::from_secs(60) {
+            // Failure reporting may inspect the line; release its lock first.
+            drop(line);
+            fail(format_args!("relay wait stalled or device removed (reason {why}, finished {progress})"));
+        }
     }
     drop(noted);
     drop(line);
