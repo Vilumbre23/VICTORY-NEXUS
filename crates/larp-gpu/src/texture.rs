@@ -355,11 +355,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // update of another alias. Track the write generation per destination.
     // Keep the existing state tracking before deciding whether to copy.
     let (written, version) = list.uses_versioned::<true>(source, &from_copy, COPY_SOURCE);
-    let first = list.alias_source_changed(placed as usize, source as usize, version);
+    let dest_version = list.alias_write_version(&to_copy);
+    // Use the actual retained host source, not just the title object's
+    // address: a re-created copy can have a different identity.
+    let source_id = Arc::as_ptr(&from_copy) as usize;
+    let placed_id = Arc::as_ptr(&to_copy) as usize;
+    let first = list.alias_copy_needed(placed as usize, placed_id, source_id, version, dest_version);
     if !first && !written {
         return true;
     }
-    list.uses(placed, &to_copy, COPY_DEST);
+    let (_, copied_version) = list.uses_versioned::<true>(placed, &to_copy, COPY_DEST);
+    list.alias_copy_recorded(placed_id, source_id, version, copied_version);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);

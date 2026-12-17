@@ -4919,8 +4919,8 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
-    /// Source identity and its last copied write version for each view.
-    alias_sources: FastMap<usize, (usize, u64)>,
+    /// Source identity and both write versions after the last alias copy.
+    alias_sources: FastMap<usize, (usize, u64, u64)>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -5024,9 +5024,12 @@ impl Deferred {
 }
 
 impl Deferred {
-    fn alias_source_changed(&mut self, placed: usize, source: usize, version: u64) -> bool {
-        self.textures.insert(placed);
-        self.alias_sources.insert(placed, (source, version)) != Some((source, version))
+    fn alias_copy_needed(&mut self, placed: usize, source: usize, source_version: u64, dest_version: u64) -> bool {
+        self.alias_sources.get(&placed).copied() != Some((source, source_version, dest_version))
+    }
+
+    fn alias_copy_recorded(&mut self, placed: usize, source: usize, source_version: u64, dest_version: u64) {
+        self.alias_sources.insert(placed, (source, source_version, dest_version));
     }
 
     fn note_gpu_write(&mut self, address: usize, len: usize) {
@@ -14557,9 +14560,15 @@ impl HostList {
             .get(&key).map_or(0, |n| n.write_version)
     }
 
-    /// Refresh each alias independently on first use, source change or write.
-    pub(crate) fn alias_source_changed(&self, placed: usize, source: usize, version: u64) -> bool {
-        self.deferred().alias_source_changed(placed, source, version)
+    /// Refresh each alias independently on first use or a write to either endpoint.
+    pub(crate) fn alias_copy_needed(&self, title: usize, placed: usize, source: usize, source_version: u64, dest_version: u64) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(title);
+        deferred.alias_copy_needed(placed, source, source_version, dest_version)
+    }
+
+    pub(crate) fn alias_copy_recorded(&self, placed: usize, source: usize, source_version: u64, dest_version: u64) {
+        self.deferred().alias_copy_recorded(placed, source, source_version, dest_version);
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -19846,21 +19855,27 @@ mod removal_report_tests {
     #[test]
     fn alias_source_changes_are_local_to_each_view_and_reset() {
         let mut deferred = Deferred::default();
-        assert!(deferred.alias_source_changed(1, 10, 0));
-        assert!(!deferred.alias_source_changed(1, 10, 0));
-        assert!(deferred.alias_source_changed(2, 10, 0));
-        assert!(deferred.alias_source_changed(1, 20, 0));
-        assert!(!deferred.alias_source_changed(2, 10, 0));
-        assert!(deferred.alias_source_changed(1, 10, 0));
-        // Reading one alias after a write must not consume the other's update.
-        assert!(deferred.alias_source_changed(1, 10, 1));
-        assert!(deferred.alias_source_changed(2, 10, 1));
-        assert!(!deferred.alias_source_changed(1, 10, 1));
-        assert!(!deferred.alias_source_changed(2, 10, 1));
+        assert!(deferred.alias_copy_needed(1, 10, 0, 0));
+        deferred.alias_copy_recorded(1, 10, 0, 1);
+        assert!(!deferred.alias_copy_needed(1, 10, 0, 1));
+        assert!(deferred.alias_copy_needed(2, 10, 0, 0));
+        deferred.alias_copy_recorded(2, 10, 0, 1);
+        assert!(deferred.alias_copy_needed(1, 20, 0, 1));
+        assert!(!deferred.alias_copy_needed(2, 10, 0, 1));
+        // A destination overwritten by another pass needs its own refresh.
+        assert!(deferred.alias_copy_needed(1, 10, 0, 2));
+        assert!(!deferred.alias_copy_needed(2, 10, 0, 1));
+        deferred.alias_copy_recorded(1, 10, 0, 3);
+        assert!(!deferred.alias_copy_needed(1, 10, 0, 3));
+        // A source write must still invalidate each destination separately.
+        assert!(deferred.alias_copy_needed(1, 10, 1, 3));
+        deferred.alias_copy_recorded(1, 10, 1, 4);
+        assert!(!deferred.alias_copy_needed(1, 10, 1, 4));
+        assert!(deferred.alias_copy_needed(2, 10, 1, 1));
         deferred.clear();
         assert!(deferred.textures.is_empty());
         assert!(deferred.alias_sources.is_empty());
-        assert!(deferred.alias_source_changed(1, 10, 0));
+        assert!(deferred.alias_copy_needed(1, 10, 0, 0));
     }
 
     #[test]
