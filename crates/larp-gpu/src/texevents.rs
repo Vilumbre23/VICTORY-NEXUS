@@ -1335,8 +1335,17 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
         .unwrap_or_else(|| crate::mips::pool_workers(logical))
 }
 
+// Aligned-page distribution adapted from VODKA v0.7.7.
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    if count <= 1 {
+        return 0;
+    }
+    // SplitMix64 finalizer on the page number so aligned strides also spread
+    // across readers, while every event for a page keeps the same reader.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
 }
 
 /// Route only over successful starts. With no readers the drain still
@@ -6130,9 +6139,31 @@ mod registry_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 8), 1);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let index = shard_index(page, count);
+                assert!(index < count);
+                assert_eq!(shard_index(page + 0xfff, count), index);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_spread_aligned_addresses_across_available_readers() {
+        for expected in [
+            &[10, 6][..],
+            &[6, 5, 5],
+            &[6, 2, 4, 4],
+            &[0, 1, 2, 2, 6, 1, 2, 2],
+        ] {
+            let mut hits = vec![0; expected.len()];
+            for i in 0..16 {
+                hits[shard_index(0x1000_0000 + i * 0x1_0000, expected.len())] += 1;
+            }
+            assert_eq!(hits, expected);
+        }
     }
 
     #[test]
@@ -6141,7 +6172,7 @@ mod registry_tests {
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
         let hosted = Hosted::for_compaction_test(0);
         let shards = [Shard::default(), Shard::default()];
-        let events = [0x1000, 0x2000, 0x3000, 0x1000, 0x2000, 0x1000]
+        let events = [1 * 0x1000, 2 * 0x1000, undefined * 0x1000, 1 * 0x1000, 2 * 0x1000, 1 * 0x1000]
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
         for late in &events {
             shards[shard_index(late.address, shards.len())].push(late.clone());
