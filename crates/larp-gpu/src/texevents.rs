@@ -6172,7 +6172,7 @@ mod registry_tests {
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
         let hosted = Hosted::for_compaction_test(0);
         let shards = [Shard::default(), Shard::default()];
-        let events = [1 * 0x1000, 2 * 0x1000, undefined * 0x1000, 1 * 0x1000, 2 * 0x1000, 1 * 0x1000]
+        let events = [0x1000, 0x2000, 0x9000, 0x1000, 0x2000, 0x1000]
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
         for late in &events {
             shards[shard_index(late.address, shards.len())].push(late.clone());
