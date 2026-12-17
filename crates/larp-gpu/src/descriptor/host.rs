@@ -2470,18 +2470,15 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    // Callers provide the immutable metadata of their known Shadow buffer.
+    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, shape: (u64, D3D12_RESOURCE_FLAGS)) {
         let Some(host) = host() else { return };
-        // SAFETY: a live resource.
-        let resource = unsafe { buffer.GetDesc() };
-        if !resource.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        if !shape.1.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
             null_buffer(buffer_null::NOT_WRITABLE);
             self.null_raw_uav_at(index);
             return;
         }
-        let Some(elements) = raw_root_elements(offset, len, resource.Width)
-            .filter(|_| resource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        else {
+        let Some(elements) = raw_root_elements(offset, len, shape.0) else {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_uav_at(index);
             return;
@@ -3680,7 +3677,7 @@ pub(super) fn shifts_line(frames: f64) {
 
 // Raw root-view emulation must not round an empty range up to one dword,
 // silently round a misaligned start down, or describe bytes outside its buffer.
-fn raw_root_elements(offset: u64, len: u64, width: u64) -> Option<u32> {
+pub(crate) fn raw_root_elements(offset: u64, len: u64, width: u64) -> Option<u32> {
     if !offset.is_multiple_of(16) || len < 4 || offset.checked_add(len)? > width {
         return None;
     }

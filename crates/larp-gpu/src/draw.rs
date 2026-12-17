@@ -4131,12 +4131,19 @@ fn root_uav_slot(
     #[cfg(feature = "diagnostics")]
     let had_copy = copy.is_some();
     let shadow = copy.filter(|s| {
-        let flags = s.host_shape().1;
+        let (width, flags) = s.host_shape();
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             once!("root UAV: of a buffer whose host copy shaders cannot write");
             return false;
         }
-        true
+        // A null view must not keep a writable shadow in the slot cache:
+        // otherwise every bind still refreshes it and schedules copy-back.
+        let Some(a) = address else { return false };
+        let offset = s.offset(a);
+        let bias = offset & 15;
+        s.left(a).checked_add(bias)
+            .and_then(|len| crate::descriptor::host::raw_root_elements(offset - bias, len, width))
+            .is_some()
     });
     let index = make(address.zip(shadow.as_deref()))?;
     #[cfg(feature = "diagnostics")]
@@ -6183,7 +6190,7 @@ impl State {
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
                     let bias = offset & 15;
                     let len = s.left(a);
-                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
+                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias, s.host_shape());
                 } else {
                     host.null_raw_uav_at(index);
                 }
