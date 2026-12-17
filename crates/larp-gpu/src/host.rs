@@ -5399,8 +5399,24 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+// A removed D3D12 device reports MAX, not a successful GPU completion.
+fn landable(mut line: impl ExactSizeIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    let len = line.len();
+    Some(line.position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(len))
+}
+
+#[test]
+fn nexus_relay_never_lands_removed_device_or_out_of_order_flights() {
+    let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+    for (completed, expected) in [
+        ([1, 5], Some(0)), ([2, 4], Some(2)), ([2, 5], Some(4)),
+        ([u64::MAX, 5], None), ([2, u64::MAX], None),
+    ] {
+        assert_eq!(landable(line.iter().copied(), completed), expected);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7516,20 +7532,21 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Scan the existing queue only as far as the first
+                // incomplete flight. No temporary Vec under the relay lock.
+                let fence_of = |l: &Late| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                };
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(line.line.iter().map(fence_of), completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(line.line.first().and_then(fence_of).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
