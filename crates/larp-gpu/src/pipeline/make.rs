@@ -974,6 +974,30 @@ fn notify_done() {
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
+/// Recording workers may arrive out of order. Never reopen an older
+/// frame's budget or let it reset the current frame's reservations.
+/// The MAX sentinel is used only before the first reservation.
+fn wait_budget_spent(previous: u64, spent: Duration, frame: u64) -> Option<Duration> {
+    if previous == frame {
+        Some(spent)
+    } else if previous == u64::MAX || frame > previous {
+        Some(Duration::ZERO)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn nexus_pipeline_wait_budget_rejects_late_recording_threads() {
+    let spent = Duration::from_millis(80);
+    assert_eq!(wait_budget_spent(u64::MAX, Duration::ZERO, 0), Some(Duration::ZERO));
+    assert_eq!(wait_budget_spent(9, spent, 9), Some(spent));
+    assert_eq!(wait_budget_spent(9, spent, 8), None);
+    assert_eq!(wait_budget_spent(9, spent, 10), Some(Duration::ZERO));
+    assert_eq!(wait_budget_spent(10, WAIT_BUDGET, 9), None);
+    assert_eq!(wait_budget_spent(10, WAIT_BUDGET, 10), Some(WAIT_BUDGET));
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -1630,9 +1654,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame != frame {
-            (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
-        }
+        let Some(frame_spent) = wait_budget_spent(spent.frame, spent.frame_spent, frame) else {
+            return;
+        };
+        (spent.frame, spent.frame_spent) = (frame, frame_spent);
         let now = Instant::now();
         let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
         let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
@@ -1654,7 +1679,9 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -2756,9 +2783,10 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
+        let Some(frame_spent) = wait_budget_spent(spent.0, spent.1, frame) else {
+            return;
+        };
+        *spent = (frame, frame_spent);
         let left = WAIT_BUDGET.saturating_sub(spent.1);
         spent.1 += left;
         left
@@ -2774,7 +2802,9 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
