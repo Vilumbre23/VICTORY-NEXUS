@@ -100,6 +100,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_RECOVERY",
     // NEXUS scheduling and shutdown controls never change a PSO's description.
     "LARP_NEXUS_PREWARM_INDIRECT",
+    "LARP_NEXUS_PREWARM_SHARPEN",
     "LARP_NEXUS_GATE_RETRY",
     "LARP_SUSPEND_GRACE_SECONDS",
     "LARP_SAVE_GRACE_SECONDS",
@@ -928,7 +929,7 @@ mod tests {
 
     #[test]
     fn nexus_runtime_controls_do_not_invalidate_manifest() {
-        for key in ["LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_GATE_RETRY",
+        for key in ["LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_PREWARM_SHARPEN", "LARP_NEXUS_GATE_RETRY",
             "LARP_SUSPEND_GRACE_SECONDS", "LARP_SAVE_GRACE_SECONDS"] {
             assert!(!affects_blobs(OsStr::new(key)));
         }
