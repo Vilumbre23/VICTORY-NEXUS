@@ -1249,6 +1249,36 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// chunks of ray tracing (the structures' and positions' pool's, `crate::sparse`, which never
 /// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`); the
 /// rest as asked.
+// Dedicated structure slabs, adapted from VODKA v0.7.7 (a88725f8).
+// Large single-owner slabs must not pin unrelated ranges in general heaps.
+pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| !std::env::var("LARP_RT_SLAB_HEAPS").is_ok_and(|v| v.trim() == "0"));
+    slab_kind(size, own, enabled)
+}
+
+fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
+    if !enabled {
+        Some(Kind::Card)
+    } else if own {
+        None
+    } else if size == FIXED_TILE_HEAP {
+        Some(Kind::CardTilesFixed)
+    } else {
+        Some(Kind::Card)
+    }
+}
+
+#[test]
+fn nexus_structure_slabs_have_separate_backing_without_changing_other_pools() {
+    assert_eq!(slab_kind(4 << 20, false, true), Some(Kind::CardTilesFixed));
+    assert_eq!(slab_kind(4 << 20, false, false), Some(Kind::Card));
+    assert_eq!(slab_kind(4 << 20, true, true), None);
+    assert_eq!(slab_kind(9 << 20, true, false), Some(Kind::Card));
+    assert_eq!(slab_kind(1 << 20, false, true), Some(Kind::Card));
+    assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, FIXED_TILE_HEAP), Kind::Card);
+}
+
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
