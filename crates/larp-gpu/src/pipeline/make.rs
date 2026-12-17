@@ -777,9 +777,19 @@ impl Pending {
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
+    fn decoration_bake(&self) -> bool {
+        self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.decoration_bake()
+    }
+
+    // These named one-shot bakes are not interchangeable with ordinary
+    // world draws. When the title watchdog is supported, preserve them
+    // rather than silently losing their persistent output on a slow PSO.
+    fn required_world(&self) -> bool {
+        self.culls() || (self.decoration_bake() && waits_for_all())
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -1113,7 +1123,7 @@ fn nexus_indirect_grace_is_shared_and_never_reopens_an_older_frame() {
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
-    if p.culls() {
+    if p.required_world() {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
@@ -1277,12 +1287,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let startup = recovering_preloads();
     // A live-world cull is essential, but a driver call on the title
     // thread cannot be interrupted by the required-PSO watchdog.
-    let made_here_flag = (startup || !p.culls()) && allow_inline_compile(startup) && claim(p);
+    let made_here_flag = (startup || !p.required_world()) && allow_inline_compile(startup) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
-        if p.culls() { bump(p); }
+        if p.required_world() { bump(p); }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
@@ -1371,7 +1381,7 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
 
 fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
-    if startup || p.culls() {
+    if startup || p.required_world() {
         return None;
     }
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
@@ -4211,6 +4221,16 @@ mod tests {
         assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn nexus_named_decoration_bake_is_lasting_but_ordinary_pixel_is_not() {
+        let bake = Pending::new(vec![test_shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])], None);
+        let ordinary = Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None);
+        assert!(bake.decoration_bake());
+        assert!(bake.lasting());
+        assert!(!ordinary.decoration_bake());
+        assert!(!ordinary.lasting());
     }
 
     #[test]
