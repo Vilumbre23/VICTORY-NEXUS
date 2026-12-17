@@ -174,6 +174,18 @@ function Fingerprint {
         title_settings = $(if (Test-Path -LiteralPath "$dataRoot\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$dataRoot\7952987A\settings.ini").Hash } else { 'absent' })
     } | ConvertTo-Json -Depth 4 -Compress
 }
+function PreparationChanges([string]$Previous, [string]$Current) {
+    try {
+        $old = ConvertFrom-Json -InputObject $Previous
+        $new = ConvertFrom-Json -InputObject $Current
+        foreach ($property in $new.PSObject.Properties) {
+            $before = $old.PSObject.Properties[$property.Name]
+            if ($null -eq $before -or (ConvertTo-Json -InputObject $before.Value -Depth 8 -Compress) -cne (ConvertTo-Json -InputObject $property.Value -Depth 8 -Compress)) {
+                $property.Name
+            }
+        }
+    } catch { 'invalid-marker' }
+}
 if ($Action -eq 'Prepare') {
     if ($FullTests -and (Test-Path -LiteralPath $exe)) {
         Push-Location $repo
@@ -244,7 +256,12 @@ if ($Action -eq 'Prepare') {
             Write-Host 'Recorded preparation already verified for this build, history, runtime, cache inventory and driver. No repeat needed.' -ForegroundColor Green
             return
         }
-        Remove-Item -LiteralPath $ready
+        if ($null -ne $current) {
+            $changed = @(PreparationChanges (Get-Content -LiteralPath $ready -Raw) $current)
+            Write-Host "Preparation changes: $($changed -join ', ')" -ForegroundColor Yellow
+        }
+        # Keep the previous marker until new preparation succeeds. Its
+        # mismatch still prevents Play; it cannot authorize changed inputs.
     }
     if (($WithVice -or $Online) -and ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
         (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi'))) {
@@ -257,15 +274,18 @@ if ($Action -eq 'Prepare') {
     # Publish the verified marker only after the full file has been written.
     $readyTemp = "$ready.$stamp.tmp"
     Fingerprint | Set-Content -LiteralPath $readyTemp -Encoding UTF8
-    Move-Item -LiteralPath $readyTemp -Destination $ready
+    Move-Item -LiteralPath $readyTemp -Destination $ready -Force
     Write-Host "Recorded pipeline preparation passed. Log: $env:LARP_LOG_FILE" -ForegroundColor Green
     Write-Host 'Game not launched. Use -Action Play for the next test.'
 } else {
     if (!(Test-Path -LiteralPath $ready) -or !(Test-Path -LiteralPath $exe)) {
         throw 'No successful recorded preparation for this revision. Run -Action Prepare first.'
     }
-    if ((Get-Content -LiteralPath $ready -Raw).Trim() -ne (Fingerprint)) {
-        throw 'Pipeline history, blob inventory, graphics settings, runtime or driver changed. Run -Action Prepare again; existing blobs are preserved.'
+    $previousFingerprint = (Get-Content -LiteralPath $ready -Raw).Trim()
+    $currentFingerprint = Fingerprint
+    if ($previousFingerprint -cne $currentFingerprint) {
+        $changed = @(PreparationChanges $previousFingerprint $currentFingerprint)
+        throw "Preparation changed: $($changed -join ', '). Run -Action Prepare again; existing blobs are preserved."
     }
     # Available physical memory at launch is a controlled test condition.
     # Do not kill other programs, change pagefile settings or trim caches.
@@ -279,6 +299,7 @@ if ($Action -eq 'Prepare') {
     $saveRoot = "$dataRoot\7952987A"
     if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
     function SaveManifest([string]$base) {
+        if ((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link at save root.' }
         $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
         if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
             throw 'Unexpected link in story data; refusing backup.'
