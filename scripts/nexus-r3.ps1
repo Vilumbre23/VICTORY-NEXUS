@@ -31,7 +31,9 @@ if (Get-Process -Name 'vodka*','larp*','game_scarlett_master','cargo','rustc' -E
 }
 $revision = (& git -C $repo rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Cannot identify checkout.' }
-if (& git -C $repo status --porcelain) { throw 'Checkout has local changes.' }
+$gitState = & git -C $repo status --porcelain
+if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
+if ($gitState) { throw 'Checkout has local changes.' }
 $runtime = Join-Path $root ('runtime-r3-' + $revision.Substring(0,12))
 $exe = Join-Path $runtime 'vodka.exe'
 $profileName = if ($WithVice) { 'vice' } else { 'clean' }
@@ -215,13 +217,30 @@ if ($Action -eq 'Prepare') {
     $env:LARP_LOG_FILE = "$root\logs\play-R3-$stamp.log"
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
-    Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
-    if (Get-Process -Name 'vodka*','larp*','game_scarlett_master' -ErrorAction SilentlyContinue) {
-        Write-Warning 'A game or relaunch process remains active; not copying live saves.'
-    } else {
-        BackupStory 'POST-PLAY'
+    $playError = $null
+    try {
+        Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
+    } catch {
+        $playError = $_
+    } finally {
+        # A crash must not skip the recovery copy, nor make it look like a
+        # verified clean shutdown. Preserve the original game error.
+        try {
+            if (Get-Process -Name 'vodka*','larp*','game_scarlett_master' -ErrorAction SilentlyContinue) {
+                Write-Warning 'A game or relaunch process remains active; not copying live saves.'
+            } elseif ($null -ne $playError) {
+                BackupStory 'POST-ERROR'
+            } else {
+                BackupStory 'POST-PLAY'
+            }
+        } catch {
+            if ($null -eq $playError) { throw }
+            Write-Warning "Post-error backup failed: $_"
+        } finally {
+            Write-Host "Log: $env:LARP_LOG_FILE"
+        }
     }
-    Write-Host "Log: $env:LARP_LOG_FILE"
+    if ($null -ne $playError) { throw $playError }
 }
 } finally {
     $operationLock.Dispose()
