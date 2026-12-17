@@ -1037,6 +1037,11 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     });
     drop(queued);
     if !sent {
+        // A disconnected writer is a failed persistence operation, not
+        // a successfully completed queue item.
+        if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!("pipeline blobs: writer unavailable; entry was not persisted");
+        }
         forget(name, &blob);
     }
 }
@@ -1083,6 +1088,8 @@ fn send(job: Job) -> bool {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                         if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
+                        } else if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                            tracing::warn!("pipeline blobs: no cache directory for queued entry");
                         }
                         forget(&name, &blob);
                     },
