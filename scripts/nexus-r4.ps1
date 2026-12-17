@@ -210,6 +210,10 @@ function PreparationChanges([string]$Previous, [string]$Current) {
     try {
         $old = ConvertFrom-Json -InputObject $Previous
         $new = ConvertFrom-Json -InputObject $Current
+        if ($null -eq $old -or $null -eq $new -or $old -isnot [pscustomobject] -or $new -isnot [pscustomobject]) { 'invalid-marker'; return }
+        foreach ($property in $old.PSObject.Properties) {
+            if ($null -eq $new.PSObject.Properties[$property.Name]) { 'removed-field:' + $property.Name }
+        }
         foreach ($property in $new.PSObject.Properties) {
             $before = $old.PSObject.Properties[$property.Name]
             if ($null -eq $before -or (ConvertTo-Json -InputObject $before.Value -Depth 8 -Compress) -cne (ConvertTo-Json -InputObject $property.Value -Depth 8 -Compress)) {
@@ -341,8 +345,12 @@ if ($Action -eq 'Prepare') {
     if ($freeMB -lt $MinFreeRamMB) {
         throw 'Insufficient available physical RAM for a controlled test. Close unused applications or restart Windows; do not delete the pipeline cache.'
     }
-    # Keep the latest story state before every actual gameplay test.
+    # Back up the selected profile, never follow a junction to another data root.
     $saveRoot = "$dataRoot\7952987A"
+    foreach ($dir in @($root, $dataRoot, $saveRoot)) {
+        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link in active profile: $dir" }
+    }
+    $saveKind = if ($Online) { 'online' } else { 'story' }
     if (!(Test-Path 'G:\')) { throw 'Backup drive G: required before playing.' }
     function SaveManifest([string]$base) {
         if ((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link at save root.' }
@@ -370,7 +378,7 @@ if ($Action -eq 'Prepare') {
             throw 'Story backup verification failed or source changed during copying.'
         }
         $before | Set-Content -LiteralPath "$backup\SHA256-SAVES.txt" -Encoding UTF8
-        Write-Host "Verified story backup: $backup"
+        Write-Host "Verified $saveKind backup: $backup"
     }
     BackupStory 'PRE-PLAY'
     Set-Location $runtime
@@ -395,6 +403,9 @@ if ($Action -eq 'Prepare') {
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
     Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
+    # Backups and launcher initialization can consume memory after the first check.
+    $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
+    if ($freeMB -lt $MinFreeRamMB) { throw 'Available RAM fell below the launch floor after backup; game remains closed.' }
     $playError = $null
     try {
         Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
