@@ -12,6 +12,7 @@ param(
     [string]$GameExe = 'D:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe',
     [switch]$WithVice,
     [switch]$Online,
+    [switch]$OnlineKeyboard,
     [string]$Server = '127.0.0.1:7777',
     [ValidatePattern('^[A-Za-z0-9_ -]{1,32}$')][string]$PlayerName = 'NexusPlayer',
     [switch]$AskServerPassword,
@@ -44,13 +45,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
 if ($gitState) { throw 'Checkout has local changes.' }
 $runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12))
 $exe = Join-Path $runtime 'vodka.exe'
+if ($OnlineKeyboard -and !$Online) { throw 'OnlineKeyboard requires Online.' }
 if ($Online -and $WithVice) { throw 'VICE and Online must use separate profiles.' }
 if ($Online -and $Server -notmatch '^[A-Za-z0-9.-]+:[0-9]{1,5}$') { throw 'Use host:port for direct connection.' }
 if ($Online) {
     $port = [int]($Server.Split(':')[-1])
     if ($port -lt 1 -or $port -gt 65535) { throw 'Invalid server port.' }
 }
-$profileName = if ($Online) { 'revived-169' } elseif ($WithVice) { 'vice' } else { 'clean' }
+$profileName = if ($Online) { 'revived-173' } elseif ($WithVice) { 'vice' } else { 'clean' }
+if ($OnlineKeyboard) { $profileName += '-keyboard' }
 if ($ReflexOff) { $profileName += '-reflex-off' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
 $game = Split-Path $GameExe -Parent
@@ -101,6 +104,10 @@ $env:LARP_NO_MODS = '1'
 # environment identity as Play, without executing any native plugins.
     if ($Online) {
         . "$PSScriptRoot\nexus-revived-profile.ps1"
+        # Match the official launcher's Controller mode. VODKA's native
+        # mouse look and vehicle camera hooks overlap the online mod's input.
+        if (!$OnlineKeyboard) { $env:LARP_MNK = '0' }
+        Write-Host "Online input: $(if ($OnlineKeyboard) { 'keyboard (compatibility test)' } else { 'controller' })"
     } elseif ($WithVice) {
         $mods = "$root\mods\vice"
         foreach ($name in @('ViceHook.dll','Kerosene.asi','Kerosene')) {
@@ -150,7 +157,9 @@ function Fingerprint {
         exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         history = $history
         blobs = (BlobInventory)
-        runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
+        # The generated larp-image is a title mapping, not a runtime
+        # dependency. Its inputs are the game, core and profile below.
+        runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Where-Object Name -notlike 'larp-image-*' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
         profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
         mods = @(if ($WithVice -or $Online) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
