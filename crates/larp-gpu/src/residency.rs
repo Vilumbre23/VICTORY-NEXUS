@@ -220,14 +220,16 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
     let wait = {
-        let mut p = paging();
-        prune(&mut p, &mut retired);
+        let p = paging();
+        // A descriptor update cares only about its own texture. Do not
+        // query every unrelated paging fence on this frequent path.
+        // Enqueue and gate still reclaim completed requests.
         p.pending
             .iter()
             .find(|e| e.resource.as_raw() as usize == key)
+            .filter(|e| unsafe { e.fence.GetCompletedValue() } < e.value)
             .map(|e| (e.fence.clone(), e.value))
     };
     if let Some((fence, value)) = wait {

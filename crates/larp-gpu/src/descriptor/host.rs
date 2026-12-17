@@ -2217,7 +2217,7 @@ impl HostHeap {
                 },
             },
         };
-        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index)) {
+        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, resource.Width, self.write_cpu(index)) {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
             return;
@@ -4111,7 +4111,7 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, width, at) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
         left_null(why, false, address, len, element, first);

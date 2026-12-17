@@ -123,22 +123,24 @@ fn legacy_range_ok(offset: u64, size: u64) -> bool {
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
 /// refuses leaves the slot unchanged; false tells the caller not to publish it.
+/// `buffer_width` is the actual width of this known host buffer, not the
+/// title allocation's width. Reuse cached host metadata rather than asking
+/// the driver a second time for every descriptor.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
+    buffer_width: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
     if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
         return false;
     }
-    // SAFETY: the dimension was checked; the resource is live.
-    let (view, resource) = unsafe { (desc.Anonymous.Buffer, buffer.GetDesc()) };
-    if resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        return false;
-    }
-    let Some((offset, size)) = byte_range(view.FirstElement, view.NumElements, element, resource.Width) else {
+    // SAFETY: the dimension of the union was checked. The caller has
+    // already established that this is a buffer and knows its host width.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let Some((offset, size)) = byte_range(view.FirstElement, view.NumElements, element, buffer_width) else {
         return false;
     };
     let Some(by_offset) = by_offset(device) else {
