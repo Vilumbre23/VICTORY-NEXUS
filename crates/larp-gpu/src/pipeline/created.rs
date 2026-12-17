@@ -856,13 +856,13 @@ pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usiz
 /// pipeline keeps the decoded state alive. The index only needs a weak
 /// reference so a key lookup alone never pins a full description.
 struct Stream {
-    bytes: Box<[u8]>,
+    bytes: Rc<[u8]>,
     decoded: std::cell::RefCell<Weak<GraphicsState>>,
 }
 
 impl Stream {
     fn new(bytes: &[u8]) -> Rc<Self> {
-        Rc::new(Self { bytes: Box::from(bytes), decoded: Default::default() })
+        Rc::new(Self { bytes: Rc::from(bytes), decoded: Default::default() })
     }
 
     fn decode(bytes: &[u8]) -> Option<GraphicsState> {
@@ -1002,7 +1002,7 @@ fn indexed_key(body: &[u8]) -> Option<String> {
     Some(record_key(&shaders, graphics.as_ref()))
 }
 
-fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+fn listed(body: &[u8], streams: &mut HashMap<Rc<[u8]>, Rc<Stream>>) -> Option<Listed> {
     let (shaders, bytes) = header(body)?;
     let state = if let Some(bytes) = bytes {
         // Validate before interning so replay stops at the same record as the save index.
@@ -1010,7 +1010,15 @@ fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Op
         while !at.0.is_empty() {
             at.subobject()?;
         }
-        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
+        // The interning index and Stream share one allocation for the
+        // description. No borrow into a whole-file input is required.
+        Some(if let Some(stream) = streams.get(bytes) {
+            Rc::clone(stream)
+        } else {
+            let stream = Stream::new(bytes);
+            streams.insert(Rc::clone(&stream.bytes), Rc::clone(&stream));
+            stream
+        })
     } else {
         None
     };
@@ -1019,22 +1027,22 @@ fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Op
 
 /// The records of a file's bytes, and the length up to the last whole one
 /// (0 for a file of another tag, or none).
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    // Borrow the keys from the input. Only complete stream bytes survive parsing.
+fn parse_records(input: impl Read) -> io::Result<(Vec<Listed>, u64)> {
+    // Stream the file with one record buffer. The interned descriptions
+    // own their bytes, so the complete history need not be resident twice.
     let mut streams = HashMap::new();
     let mut records = Vec::new();
-    if !bytes.starts_with(TAG) {
-        return (records, 0);
-    }
-    let mut at = Reader(&bytes[TAG.len()..]);
-    let mut whole = TAG.len();
-    while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
-        listed(body, &mut streams).map(|l| (len, l))
-    }) {
-        whole += 4 + record.0 as usize;
-        records.push(record.1);
-    }
-    (records, whole as u64)
+    let whole = read_records(input, TAG, |body| {
+        let Some(record) = listed(body, &mut streams) else { return false };
+        records.push(record);
+        true
+    })?;
+    Ok((records, whole))
+}
+
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    parse_records(bytes).unwrap()
 }
 
 #[cfg(test)]
@@ -1168,6 +1176,22 @@ mod stream_tests {
     }
 
     #[test]
+    fn streaming_pipeline_history_reuses_descriptions_across_record_boundaries() {
+        let mask = subobject(9, &42u32.to_le_bytes());
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, Some(&mask));
+        push(&mut file, 2, Some(&mask));
+        let complete = file.len();
+        push(&mut file, 3, Some(&mask));
+        file.pop();
+        let (records, whole) = parse_records(BufReader::with_capacity(3, file.as_slice())).unwrap();
+        assert_eq!(whole, complete as u64);
+        assert_eq!(records.len(), 2);
+        assert!(Rc::ptr_eq(records[0].state.as_ref().unwrap(), records[1].state.as_ref().unwrap()));
+        assert_ne!(records[0].key(), records[1].key());
+    }
+
+    #[test]
     fn incomplete_subobject_stops_the_file_at_the_last_whole_record() {
         let mask = subobject(9, &42u32.to_le_bytes());
         for len in 1..mask.len() {
@@ -1189,7 +1213,21 @@ mod stream_tests {
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+    let file = match std::fs::File::open(dir.join(FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline history: cannot open recorded creations");
+            return Vec::new();
+        }
+    };
+    match parse_records(BufReader::with_capacity(IO_BUFFER, file)) {
+        Ok((records, _)) => records,
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline history: read failed, ignoring partial replay");
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
