@@ -2067,6 +2067,10 @@ fn spawn_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> std::io::R
 // Do not hold thousands of graphics PSOs resident in a process that exits.
 static OFFLINE_REPLAY: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn offline_replay() -> bool {
+    OFFLINE_REPLAY.load(Ordering::Acquire)
+}
+
 pub fn prepare_recorded_pipelines() -> Result<(), String> {
     if lazy_pipelines() {
         return Err("recorded pipeline preparation requires LARP_LAZY_PIPELINES=0".into());
