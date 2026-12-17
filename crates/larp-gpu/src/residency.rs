@@ -23,7 +23,9 @@ struct Pending {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    // Hold queue references until paging completes; a recycled COM address
+    // must not make a new queue look as if it has already waited.
+    waited: Vec<ID3D12CommandQueue>,
 }
 
 struct Paging {
@@ -85,7 +87,21 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
-    let free = paging().free.pop();
+    // Loading may enqueue thousands of textures before the next submission.
+    // Reap completed paging work here too, instead of retaining all those
+    // resources and allocating a fence for every enqueue.
+    let mut retired = Vec::new();
+    let free = {
+        let mut p = paging();
+        // Scan periodically rather than polling the whole in-flight set
+        // for every texture in a burst.
+        static ENQUEUES: AtomicU64 = AtomicU64::new(0);
+        if ENQUEUES.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+            prune(&mut p, &mut retired);
+        }
+        p.free.pop()
+    };
+    drop(retired);
     let mut f = match free {
         Some(f) => f,
         // SAFETY: a plain creation.
@@ -97,7 +113,10 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
             }
         },
     };
-    let value = f.value + 1;
+    let Some(value) = f.value.checked_add(1).filter(|&v| v != u64::MAX) else {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
     let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
@@ -125,17 +144,22 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+fn prune(p: &mut Paging, retired: &mut Vec<Pending>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
+        if completed >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
-            retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+            // Do not recycle a removed-device fence or one whose next
+            // value would be the removal sentinel.
+            if completed != u64::MAX && done.value < u64::MAX - 1 {
+                p.free.push(PagingFence {
+                    fence: done.fence.clone(),
+                    value: done.value,
+                });
+            }
+            retired.push(done);
         } else {
             i += 1;
         }
@@ -164,13 +188,13 @@ fn gate(queue: &ID3D12CommandQueue) {
     prune(&mut p, &mut retired);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
-        if e.waited.contains(&key) {
+        if e.waited.iter().any(|q| q.as_raw() as usize == key) {
             continue;
         }
         // SAFETY: our queue and a fence of ours.
         match unsafe { queue.Wait(&e.fence, e.value) } {
             Ok(()) => {
-                e.waited.push(key);
+                e.waited.push(queue.clone());
                 ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
@@ -216,13 +240,20 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 fn wait_for(fence: &ID3D12Fence, value: u64) {
     // SAFETY: a null event waits synchronously. On failure, poll until
     // completion or device removal (GetCompletedValue returns u64::MAX).
+    // A failed event registration must not spin a CPU core indefinitely.
     unsafe {
         if fence
             .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
             .is_err()
         {
+            let mut polls = 0u32;
             while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
+                if polls < 32 {
+                    polls += 1;
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
         }
     }
