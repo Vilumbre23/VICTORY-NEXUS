@@ -27,9 +27,13 @@ pub(crate) fn expand_rects(
     stride: usize,
     elements: impl Iterator<Item = (u32, u32)> + Clone,
 ) {
+    // Empty or corrupt vertex layouts must not panic in the CPU fallback.
+    let Some(out_stride) = stride.checked_mul(6).filter(|&n| n != 0) else {
+        return;
+    };
     for (rect, out) in src
-        .chunks_exact(3 * stride)
-        .zip(dst.chunks_exact_mut(6 * stride))
+        .chunks_exact(out_stride / 2)
+        .zip(dst.chunks_exact_mut(out_stride))
     {
         let v = |i: usize| &rect[i * stride..(i + 1) * stride];
         for (slot, i) in [0, 1, 2, 0, 2].into_iter().enumerate() {
@@ -134,8 +138,12 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && man != 0 {
+        // Preserve NaN (quiet), rather than turning it into infinity.
+        return sign | 0x7e00 | ((man >> 13) as u16);
+    }
     if exp >= 31 {
-        return sign | 0x7c00; // too large: infinity
+        return sign | 0x7c00; // infinity or overflow
     }
     if exp <= 0 {
         if exp < -10 {
@@ -152,8 +160,52 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
-    // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
+    // Round to nearest, ties to even, as for subnormals. A carry out
+    // of the mantissa increments the exponent.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let q = man >> 13;
+    let r = man & 0x1fff;
+    let rounded = q + u32::from(r > 0x1000 || (r == 0x1000 && q & 1 != 0));
+    sign | (half + rounded) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_rectangle_stride_does_not_touch_output() {
+        let mut dst = [0xa5; 24];
+        for stride in [0, usize::MAX, usize::MAX / 6 + 1] {
+            expand_rects(&[0; 12], &mut dst, stride, std::iter::empty());
+            assert_eq!(dst, [0xa5; 24]);
+        }
+    }
+
+    #[test]
+    fn rectangle_fallback_keeps_winding_and_fourth_corner() {
+        let input = [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let src: Vec<_> = input.into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut dst = [0; 48];
+        expand_rects(&src, &mut dst, 8, [(0, 16)].into_iter());
+        let values: Vec<_> = dst.chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(values, [0., 0., 0., 1., 1., 1., 0., 0., 1., 1., 1., 0.]);
+    }
+
+    #[test]
+    fn half_conversion_rounds_even_and_preserves_special_values() {
+        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+        assert_eq!(f32_to_half(-0.0), 0x8000);
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+        assert!(half_to_f32(f32_to_half(f32::NAN)).is_nan());
+        for bits in 0..=u16::MAX {
+            let value = half_to_f32(bits);
+            if !value.is_nan() {
+                assert_eq!(f32_to_half(value), bits);
+            }
+        }
+    }
 }
