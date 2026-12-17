@@ -3572,10 +3572,12 @@ mod placed_mip_tests {
         };
         let stride = 256 * host.Height as usize;
         let mut upload = vec![0; stride * usize::from(host.DepthOrArraySize)];
+        let allocated = upload.len() as u64;
         assert!(crate::texture::detile_into(
             &layout,
             &tiled,
             upload.as_mut_ptr(),
+            allocated,
             &[part]
         ));
         for (z, slice) in upload.chunks_exact(stride).enumerate() {
