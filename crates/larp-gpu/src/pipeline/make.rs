@@ -2613,6 +2613,12 @@ fn progress() {
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    if !recovering_preloads()
+                        && DXIL_SHED_REQUESTED.swap(false, Ordering::AcqRel)
+                        && gameplay_dxil_shed_needed(super::kept()[3], avail_memory_headroom())
+                    {
+                        super::shed_dxil();
+                    }
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -3978,6 +3984,24 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+static DXIL_SHED_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+// Retain a modest warm working set during gameplay. Startup still sheds
+// as before; unknown headroom retains the previous conservative policy.
+fn gameplay_dxil_shed_needed(bytes: u64, headroom: Option<(u64, u64)>) -> bool {
+    bytes >= (256 << 20) || headroom.is_none_or(|(commit, ram)| commit.min(ram) < (3u64 << 30))
+}
+
+#[cfg(test)]
+#[test]
+fn gameplay_dxil_shedding_respects_memory_headroom() {
+    let plenty = Some((8u64 << 30, 4u64 << 30));
+    assert!(!gameplay_dxil_shed_needed(4 << 20, plenty));
+    assert!(gameplay_dxil_shed_needed(256 << 20, plenty));
+    assert!(gameplay_dxil_shed_needed(4 << 20, Some((2u64 << 30, 8u64 << 30))));
+    assert!(gameplay_dxil_shed_needed(4 << 20, Some((8u64 << 30, 2u64 << 30))));
+    assert!(gameplay_dxil_shed_needed(4 << 20, None));
+}
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
@@ -3985,7 +4009,9 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        // finished() also runs on title threads. Never scan shader cache
+        // files synchronously from a draw that happened to finish a batch.
+        DXIL_SHED_REQUESTED.store(true, Ordering::Release);
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
