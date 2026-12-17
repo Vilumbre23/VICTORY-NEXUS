@@ -6623,6 +6623,45 @@ fn plan_cpu_fill(plan: &mut FastMap<usize, Planned>, step: &CardStep) {
     }
 }
 
+// by_copy is sorted by owner, not address. Index larger snapshots by
+// address once so repeated ownership queries don't scan unrelated ranges.
+// Prefix maxima include nested/overlapping intervals, including readback
+// owner zero. Small snapshots still use the original linear path.
+struct CopyRangeIndex<'a> {
+    ranges: &'a [(usize, usize, usize)],
+    ordered: Vec<(usize, usize, usize)>,
+    max_end: Vec<usize>,
+}
+
+impl<'a> CopyRangeIndex<'a> {
+    fn new(ranges: &'a [(usize, usize, usize)]) -> Self {
+        let mut index = Self { ranges, ordered: Vec::new(), max_end: Vec::new() };
+        if ranges.len() >= 32 {
+            index.ordered.extend_from_slice(ranges);
+            index.ordered.sort_unstable_by_key(|&(_, a, b)| (a, b));
+            let mut end = 0;
+            for &(_, _, b) in &index.ordered {
+                end = end.max(b);
+                index.max_end.push(end);
+            }
+        }
+        index
+    }
+
+    fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, usize)> {
+        let candidates = if from >= to {
+            &self.ranges[..0]
+        } else if self.ordered.is_empty() {
+            self.ranges
+        } else {
+            let start = self.max_end.partition_point(|&end| end <= from);
+            let end = self.ordered.partition_point(|&(_, a, _)| a < to);
+            &self.ordered[start.min(end)..end]
+        };
+        candidates.iter().filter(move |&&(_, a, b)| a < to && from < b)
+    }
+}
+
 /// Which steps the card can do in queue order instead of settling the flights.
 fn plan_card_order(
     runs: &[&HostList],
@@ -6641,8 +6680,9 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
+    let range_index = CopyRangeIndex::new(by_copy);
     let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
+        let mut owners = range_index.overlaps(from, to).map(|&(o, _, _)| o);
         let first = owners.next()?;
         owners.all(|o| o == first).then_some(first)
     };
@@ -6703,7 +6743,7 @@ fn plan_card_order(
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if range_index.overlaps(src, src + len).any(|&(o, _, _)| o != key(&source)) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6785,7 +6825,7 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(written, by_copy, mine, from, to) {
+                if !any_written(from, to) || !range_index.overlaps(from, to).any(|&(owner, _, _)| owner != mine) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6805,7 +6845,7 @@ fn plan_card_order(
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if range_index.overlaps(a, b).any(|&(p, _, _)| p != o) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
@@ -19947,5 +19987,27 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_copy_range_index_matches_linear_overlap_queries() {
+    for n in [12, 128] {
+        let mut ranges: Vec<_> = (0..n).map(|i| (i % 7, (i * 37) % 257, (i * 37) % 257 + 1 + (i * 13) % 64)).collect();
+        ranges.push((0, 1, 400));
+        ranges.push((4, 8, 12));
+        let index = CopyRangeIndex::new(&ranges);
+        for from in (0..430).step_by(3) {
+            for len in [1, 4, 25, 150] {
+                let to = from + len;
+                let mut expected: Vec<_> = ranges.iter().copied().filter(|&(_, a, b)| a < to && from < b).collect();
+                let mut actual: Vec<_> = index.overlaps(from, to).copied().collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(index.overlaps(5, 5).count(), 0);
     }
 }
