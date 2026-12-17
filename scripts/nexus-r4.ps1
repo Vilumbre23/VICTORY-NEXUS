@@ -23,6 +23,12 @@ param(
     [switch]$PrewarmDlss,
     [switch]$NoPrewarmDlss,
     [ValidateSet('auto','1','0')][string]$DeferredLists = 'auto',
+    [ValidateSet('demand','normal','normal-unthrottled','above')][string]$ThinPriority = 'normal-unthrottled',
+    [ValidateRange(2,8)][int]$ThinWorkers = 6,
+    [ValidateSet('all','fast')][string]$ThinCores = 'all',
+    [ValidateRange(5,8)][int]$RenderWorkers = 8,
+    [ValidateSet('30','40','60')][string]$FrameRate = '60',
+    [switch]$LightingSplits,
     [switch]$FullTests,
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
 )
@@ -101,13 +107,21 @@ $env:LARP_NEXUS_PREWARM_INDIRECT = '1'
 $env:LARP_NEXUS_PREWARM_SHARPEN = '1'
  # Compare list translation modes using measured frame times, not CPU count alone.
 $env:LARP_DEFER_LISTS = $DeferredLists
+$env:LARP_THIN_PRIORITY = $ThinPriority
+$env:LARP_THIN_THREADS = [string]$ThinWorkers
+$env:LARP_THIN_CORES = $ThinCores
+$env:LARP_SUBRENDER_WORKERS = [string]$RenderWorkers
+# Match VODKA 0.7.7's conservative lighting policy (reflection/mirror reports).
+# The original phases still run; only experimental work partitioning changes.
+$env:LARP_LIGHTING_SPLIT = if ($LightingSplits) { '1' } else { '0' }
+$env:LARP_P11_SPLIT = $env:LARP_LIGHTING_SPLIT
 # The last run created its first DLSS feature inside gameplay (1.94 s).
 # The prewarm code checks exact dimensions, VRAM and physical/commit headroom.
 if ($PrewarmDlss -and $NoPrewarmDlss) { throw 'Conflicting DLSS prewarm switches.' }
 if (!$NoPrewarmDlss) { $env:LARP_NEXUS_PREWARM_DLSS = '1' }
 if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
 $env:LARP_FRAME_GENERATOR = 'fsr'
-$env:LARP_FRAME_RATE = '60'
+$env:LARP_FRAME_RATE = $FrameRate
 $env:LARP_NO_MODS = '1'
 # PrepareRecordedPipelines never calls mods::load_mods. Set the same
 # environment identity as Play, without executing any native plugins.
@@ -169,7 +183,7 @@ function Fingerprint {
         # The generated larp-image is a title mapping, not a runtime
         # dependency. Its inputs are the game, core and profile below.
         runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Where-Object Name -notlike 'larp-image-*' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
-        profile = "series-s/1080p/$scaleLabel/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
+        profile = "series-s/1080p/$scaleLabel/fg-off/full/no-depth-auto/reserve-4096-6144/split-$($env:LARP_LIGHTING_SPLIT)/$profileName"
         mods = @(if ($WithVice -or $Online) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
         })
@@ -291,7 +305,23 @@ if ($Action -eq 'Prepare') {
     $currentFingerprint = Fingerprint
     if ($previousFingerprint -cne $currentFingerprint) {
         $changed = @(PreparationChanges $previousFingerprint $currentFingerprint)
-        throw "Preparation changed: $($changed -join ', '). Run -Action Prepare again; existing blobs are preserved."
+        if (!$changed.Count -or ($changed | Where-Object { $_ -notin 'history','blobs' })) {
+            throw "Preparation changed: $($changed -join ', '). Run -Action Prepare again; existing blobs are preserved."
+        }
+        # History grows in normal gameplay. Revalidate recorded PSOs with
+        # the existing executable under the operation lock, never rebuild
+        # the core or trust changed cache contents without verification.
+        $os = Get-CimInstance Win32_OperatingSystem
+        if ([math]::Floor([double]$os.FreePhysicalMemory / 1024) -lt $MinFreeRamMB) {
+            throw 'Insufficient available RAM for cache refresh. Close unused applications.'
+        }
+        Write-Host "Cache-only changes ($($changed -join ', ')); refreshing recorded pipelines without compiling the core."
+        Set-Location $runtime
+        $env:LARP_LOG_FILE = "$root\logs\recorded-R4-refresh-$stamp.log"
+        Invoke-Native $exe @('prepare-recorded-pipelines',$game)
+        $readyTemp = "$ready.$stamp.tmp"
+        Fingerprint | Set-Content -LiteralPath $readyTemp -Encoding UTF8
+        Move-Item -LiteralPath $readyTemp -Destination $ready -Force
     }
     # Available physical memory at launch is a controlled test condition.
     # Do not kill other programs, change pagefile settings or trim caches.
@@ -353,7 +383,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
+    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     $playError = $null
     try {

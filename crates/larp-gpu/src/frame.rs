@@ -44,22 +44,32 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
-fn sleep_then_spin(wait: Duration) {
-    if wait.is_zero() {
-        return;
-    }
-    let Some(deadline) = Instant::now().checked_add(wait) else {
-        return;
-    };
-    let (coarse, _) = sleep_spin_split(wait);
+/// Absolute deadline, adapted from VODKA 0.7.7. Do not sleep again
+/// for time that elapsed between planning a frame wait and reaching it.
+fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> Duration {
+    let began = now();
+    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        sleep(coarse);
     }
-    while Instant::now() < deadline {
-        std::hint::spin_loop();
+    let mut end = began;
+    if end < deadline {
+        end = now();
+        while end < deadline {
+            std::hint::spin_loop();
+            end = now();
+        }
     }
+    end.saturating_duration_since(began)
+}
+
+fn wait_from(observed: Instant, wait: Duration) -> Duration {
+    if wait.is_zero() {
+        return Duration::ZERO;
+    }
+    observed.checked_add(wait).map_or(Duration::ZERO, |deadline| {
+        wait_until(deadline, Instant::now, std::thread::sleep)
+    })
 }
 
 struct Clock {
@@ -224,14 +234,15 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration, u64) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration, u64, Instant) {
     let mut clock = clock();
     let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let observed = Instant::now();
+    let elapsed = observed.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let previous = last(kind).load(Ordering::Relaxed);
     let tick = c.first.saturating_add(u64::try_from(elapsed / interval + 1).unwrap_or(u64::MAX))
@@ -242,6 +253,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration, u64) {
         Duration::from_nanos(u64::try_from(at.saturating_sub(elapsed)).unwrap_or(u64::MAX)),
         c.interval,
         previous,
+        observed,
     )
 }
 
@@ -273,7 +285,7 @@ pub(crate) extern "system" fn wait(
     // Use one clock snapshot for the tick, interval and last observed
     // event. A concurrent FPS setting must not classify this old tick
     // using a different interval.
-    let (tick, wait, interval, previous) = next_tick(kind);
+    let (tick, wait, interval, previous, observed) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     let poll = limit < interval;
     let _timed = crate::framewaits::call(if poll {
@@ -289,18 +301,14 @@ pub(crate) extern "system" fn wait(
     let (tick, wait) = catch_up_tick(tick, wait, limit, previous, poll);
     #[cfg(feature = "replay")]
     let wait = diagnostic_wait(unpaced(), !poll, wait);
-    let wait_started = Instant::now();
+    let blocked = wait_from(observed, wait.min(limit));
     let hr = if wait > limit {
-        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
-    // Actual elapsed time includes OS scheduling overshoot rather than
-    // pretending that the requested sleep was always exact.
-    let wait_us = if wait.min(limit).is_zero() { 0 } else { wait_started.elapsed().as_micros() as u64 };
+    let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     #[cfg(feature = "diagnostics")]
@@ -390,10 +398,23 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        sleep_then_spin(Duration::ZERO);
+        assert_eq!(wait_from(t0, Duration::ZERO), Duration::ZERO);
         assert!(t0.elapsed() < Duration::from_millis(5));
 
-        sleep_then_spin(Duration::MAX);
+        assert_eq!(wait_from(t0, Duration::MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn nexus_absolute_deadline_does_not_repeat_sleep_after_preemption() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(16);
+        assert_eq!(wait_until(deadline, || start + Duration::from_millis(20), |_| panic!("late wait must not sleep")), Duration::ZERO);
+        let time = std::cell::Cell::new(start + Duration::from_millis(10));
+        let blocked = wait_until(deadline, || time.get(), |coarse| {
+            assert_eq!(coarse, Duration::from_micros(4500));
+            time.set(deadline + Duration::from_millis(1));
+        });
+        assert_eq!(blocked, Duration::from_millis(7));
     }
 
     #[test]
