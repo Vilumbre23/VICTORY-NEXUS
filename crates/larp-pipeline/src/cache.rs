@@ -16,11 +16,19 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::for_version_parts(id, version, [input])
+    }
+
+    /// Hash concatenated input without allocating a concatenation. Part
+    /// boundaries are not encoded: existing cache keys remain identical.
+    pub fn for_version_parts<'a>(id: &str, version: u32, parts: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -111,6 +119,21 @@ fn tempfile_in(dir: &Path) -> PathBuf {
 mod tests {
     use super::{Cache, CacheKey};
     use crate::Converter;
+    #[test]
+    fn split_input_keeps_existing_cache_identity() {
+        let data = vec![0x5au8; 8193];
+        for at in [0, 1, 31, 64, 1023, 1024, 4096, data.len()] {
+            assert_eq!(
+                CacheKey::for_version_parts("shader", 2, [&data[..at], &[][..], &data[at..]]),
+                CacheKey::for_version("shader", 2, &data),
+            );
+        }
+        let mut original = blake3::Hasher::new();
+        original.update(b"shader\0");
+        original.update(&2u32.to_le_bytes());
+        original.update(&data);
+        assert_eq!(CacheKey::for_version("shader", 2, &data).as_bytes(), original.finalize().as_bytes());
+    }
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -593,16 +593,15 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    let input = [
+    // Version 2 distinguishes translations made for 32-lane hosts.
+    // Hash the same byte sequence without copying the entire container.
+    CacheKey::for_version_parts(id, 2, [
         &build[..],
-        &[u8::from(wave32)],
-        &[u8::from(diagnostics)],
+        &[u8::from(wave32)][..],
+        &[u8::from(diagnostics)][..],
         &rules[..],
         container,
-    ]
-    .concat();
-    // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    ])
 }
 
 fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
