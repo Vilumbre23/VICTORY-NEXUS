@@ -141,6 +141,26 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     }
 }
 
+// Optional NEXUS reserve for the title's allocations after the menu.
+// Never lower the established safety floors, including on bad input.
+fn configured_preload_floor(base: u64, raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| base.max(mb.clamp(0, 16384) << 20))
+        .unwrap_or(base)
+}
+
+fn effective_preload_floor(tier: u8) -> Option<u64> {
+    let base = preload_floor_for(preload_no_depth_mode(), tier)?;
+    static DRAWN: OnceLock<u64> = OnceLock::new();
+    static UNSEEN: OnceLock<u64> = OnceLock::new();
+    let (cell, key) = if tier == TIER_DRAWN {
+        (&DRAWN, "LARP_NEXUS_DRAWN_FREE_MB")
+    } else {
+        (&UNSEEN, "LARP_NEXUS_UNSEEN_FREE_MB")
+    };
+    Some(*cell.get_or_init(|| configured_preload_floor(base, std::env::var(key).ok().as_deref())))
+}
+
 fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     match headroom {
         Some((commit, phys)) => commit >= floor && phys >= floor,
@@ -295,11 +315,11 @@ pub(crate) fn resample_drawn_preloads() {
 }
 
 pub(crate) fn drawn_preload_floor() -> Option<u64> {
-    preload_floor_for(preload_no_depth_mode(), TIER_DRAWN)
+    effective_preload_floor(TIER_DRAWN)
 }
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+    let Some(floor) = effective_preload_floor(tier) else {
         return false;
     };
     let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
@@ -601,6 +621,15 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
+        // A driver call can take long enough for the title or another
+        // compiler to spend the earlier headroom. Recheck the speculative
+        // decision before publishing an immutable resident PSO.
+        let keep_preload = keep_preload && (
+            !std::env::var_os("LARP_NEXUS_RECHECK_PRELOAD").is_some_and(|v| v == "1")
+            || effective_preload_floor(self.preload_tier()).is_some_and(|floor| {
+                avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= floor)
+            })
+        );
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -4886,6 +4915,16 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn nexus_preload_reserve_never_reduces_base_floor() {
+        assert_eq!(configured_preload_floor(2 * GIB, Some("4096")), 4 * GIB);
+        assert_eq!(configured_preload_floor(4 * GIB, Some("6144")), 6 * GIB);
+        for raw in [None, Some("bad"), Some("1")] {
+            assert_eq!(configured_preload_floor(4 * GIB, raw), 4 * GIB);
+        }
+        assert_eq!(configured_preload_floor(4 * GIB, Some("18446744073709551615")), 16 * GIB);
     }
 
     #[test]
