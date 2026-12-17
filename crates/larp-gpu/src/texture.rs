@@ -699,10 +699,24 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
+fn checked_texture_end(start: usize, len: usize) -> Option<usize> {
+    if len != 0 && start == 0 { return None; }
+    start.checked_add(len)
+}
+
+#[test]
+fn nexus_texture_probe_rejects_null_and_wrapped_ranges() {
+    assert_eq!(checked_texture_end(0, 0), Some(0));
+    assert_eq!(checked_texture_end(0, 1), None);
+    assert_eq!(checked_texture_end(4096, 8192), Some(12288));
+    assert_eq!(checked_texture_end(usize::MAX - 3, 4), None);
+}
+
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
+    if checked_texture_end(at as usize, len).is_none() { return false; }
     let (there, of) = readable(at as usize, len, true);
     there == of
 }
@@ -775,7 +789,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         return 0;
     }
     let start = at as usize;
-    let end = start.saturating_add(len);
+    let Some(end) = checked_texture_end(start, len) else { return 0; };
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
@@ -788,7 +802,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // 90-160 ms a frame.
     const BLOCK: usize = 64 << 10;
     const KERNEL_PAGE: usize = 4096;
-    let last_byte = start.saturating_add(len - 1);
+    let last_byte = end - 1;
     let (first, last) = (start / BLOCK, last_byte / BLOCK);
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
