@@ -1669,7 +1669,10 @@ fn evaluate_with_history(
     reset: bool,
     evaluate: impl FnOnce(bool) -> u32,
 ) -> Result<bool, u32> {
-    let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
+    let previous = last_evaluated.load(Relaxed);
+    // Zero means there has never been a successful evaluation, not that
+    // dispatch zero established temporal history. Reset the first frame.
+    let reset = reset || previous == 0 || previous.checked_add(1) != Some(dispatch);
     let result = evaluate(reset);
     if succeeded(result) {
         last_evaluated.store(dispatch, Relaxed);
@@ -2262,7 +2265,7 @@ mod tests {
         // The caller supplies the title reset or a change of mode. A gap
         // in this feature's dispatch numbers can also force a reset.
         for (feature, dispatch, requested, expected) in [
-            (&sr, 1, false, false),
+            (&sr, 1, false, true),
             (&sr, 2, false, false),
             (&sr, 4, false, true),
             (&sr, 5, false, false),
@@ -2278,6 +2281,20 @@ mod tests {
             });
             assert_eq!(published, Ok(expected), "generation dispatch {dispatch}");
         }
+    }
+
+    #[test]
+    fn nexus_first_dlss_evaluation_always_resets_uninitialized_history() {
+        let history = super::AtomicU64::new(0);
+        assert_eq!(super::evaluate_with_history(&history, 1, false, |reset| {
+            assert!(reset);
+            0xBAD0_0001
+        }), Err(0xBAD0_0001));
+        assert_eq!(super::evaluate_with_history(&history, 1, false, |reset| {
+            assert!(reset);
+            1
+        }), Ok(true));
+        assert_eq!(super::evaluate_with_history(&history, 2, false, |_| 1), Ok(false));
     }
 
     #[test]
