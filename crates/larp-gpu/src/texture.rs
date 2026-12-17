@@ -152,7 +152,7 @@ struct Through {
     )>,
 }
 
-/// The most levels times layers [`alias`] copies (a cube of nine levels).
+/// The most subresources [`alias`] stages (nine mips, six layers, two planes).
 const ALIAS_PARTS: u32 = 108;
 
 fn alias_parts(a: [u32; 3], b: [u32; 3]) -> Option<u32> {
@@ -240,15 +240,16 @@ static THROUGH: Mutex<Option<AliasPlans<Arc<AliasPlan>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
-    if placed == source {
+    if placed == source || to_copy.texture == from_copy.texture {
         return true;
     }
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
     let key = AliasKey { placed: placed as usize, source: source as usize };
     let plan = {
@@ -276,9 +277,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     // A D3D12 subresource index includes the plane after
                     // mip and array slice. A depth/stencil alias must not
                     // silently copy only the first plane.
-                    let (Some((from_copy, _)), Some((to_copy, _))) =
-                        (crate::resource::host_side(source), crate::resource::host_side(placed))
-                    else { return false };
                     let Some(parts) = alias_parts(from_copy.shape(), to_copy.shape()) else {
                         return false;
                     };
@@ -356,14 +354,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // A read of the source by one alias must not consume a pending
     // update of another alias. Track the write generation per destination.
     // Keep the existing state tracking before deciding whether to copy.
-    let (written, version) = crate::resource::host_side(source).map_or((false, 0), |(copy, _)| {
-        list.uses_versioned::<true>(source, &copy, COPY_SOURCE)
-    });
+    let (written, version) = list.uses_versioned::<true>(source, &from_copy, COPY_SOURCE);
     let first = list.alias_source_changed(placed as usize, source as usize, version);
     if !first && !written {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
+    list.uses(placed, &to_copy, COPY_DEST);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
