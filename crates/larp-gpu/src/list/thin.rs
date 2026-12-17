@@ -1818,30 +1818,25 @@ fn promote_pending(
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    // Allocate and rank heavy batches before excluding every translator.
+    // A recording that completes meanwhile cannot re-enter READY.
+    let mut ranked = (pending.len() >= 4).then(|| {
+        (pending_ranks(pending), smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::from_elem(None, pending.len()))
+    });
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
     }
-    if pending.len() >= 4 && ready.queue.len() >= 16 {
-        // A heavy submission used to scan the whole ready queue for every
-        // recording while holding its global lock. Match by allocation
-        // identity in one pass, retaining unrelated work in FIFO order.
-        let mut ranks = std::collections::HashMap::with_capacity(pending.len());
-        for (i, rec) in pending.iter().enumerate() {
-            if !rec.done() {
-                ranks.entry(Arc::as_ptr(rec)).or_insert(i);
-            }
-        }
-        let mut matched = vec![None; pending.len()];
+    if ready.queue.len() >= 16 && let Some((ranks, matched)) = ranked.as_mut() {
         ready.queue.retain(|rec| {
-            if let Some(i) = ranks.remove(&Arc::as_ptr(rec)) {
+            if !rec.done() && let Some(i) = ranks.remove(&Arc::as_ptr(rec)) {
                 matched[i] = Some(rec.clone());
                 false
             } else {
                 true
             }
         });
-        promoted.extend(matched.into_iter().flatten());
+        promoted.extend(matched.iter_mut().filter_map(Option::take));
     } else {
         for rec in pending {
             if !rec.done()

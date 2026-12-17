@@ -21,6 +21,8 @@ param(
     [switch]$ReflexOff,
     [switch]$UltraQuality,
     [switch]$PrewarmDlss,
+    [switch]$NoPrewarmDlss,
+    [ValidateSet('auto','1','0')][string]$DeferredLists = 'auto',
     [switch]$FullTests,
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
 )
@@ -97,8 +99,12 @@ $env:LARP_SUSPEND_GRACE_SECONDS = '8'
 $env:LARP_SAVE_GRACE_SECONDS = '8'
 $env:LARP_NEXUS_PREWARM_INDIRECT = '1'
 $env:LARP_NEXUS_PREWARM_SHARPEN = '1'
-# Experimental: compare separately from the baseline run.
-if ($PrewarmDlss) { $env:LARP_NEXUS_PREWARM_DLSS = '1' }
+ # Compare list translation modes using measured frame times, not CPU count alone.
+$env:LARP_DEFER_LISTS = $DeferredLists
+# The last run created its first DLSS feature inside gameplay (1.94 s).
+# The prewarm code checks exact dimensions, VRAM and physical/commit headroom.
+if ($PrewarmDlss -and $NoPrewarmDlss) { throw 'Conflicting DLSS prewarm switches.' }
+if (!$NoPrewarmDlss) { $env:LARP_NEXUS_PREWARM_DLSS = '1' }
 if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
 $env:LARP_FRAME_GENERATOR = 'fsr'
 $env:LARP_FRAME_RATE = '60'
@@ -347,7 +353,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | TraceHitches=$TraceHitches"
+    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     $playError = $null
     try {
