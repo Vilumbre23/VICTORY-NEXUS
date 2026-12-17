@@ -421,18 +421,37 @@ pub(crate) struct Writes {
 
 impl Writes {
     pub(crate) fn insert(&mut self, from: usize, to: usize) {
-        if from >= to {
-            return;
-        }
-        let first = self.ranges.partition_point(|&(_, end)| end < from);
-        let after = self.ranges.partition_point(|&(start, _)| start <= to);
-        if first == after {
-            self.ranges.insert(first, (from, to));
-        } else {
-            self.ranges[first] = (from.min(self.ranges[first].0), to.max(self.ranges[after - 1].1));
-            self.ranges.drain(first + 1..after);
-        }
+        insert_write_range(&mut self.ranges, from, to);
     }
+}
+
+fn insert_write_range(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let first = ranges.partition_point(|&(_, end)| end < from);
+    let after = ranges.partition_point(|&(start, _)| start <= to);
+    if first == after {
+        ranges.insert(first, (from, to));
+    } else {
+        ranges[first] = (from.min(ranges[first].0), to.max(ranges[after - 1].1));
+        ranges.drain(first + 1..after);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_readback_ranges_merge_without_gaps_or_empty_intervals() {
+    let mut ranges = Vec::new();
+    for (from, to) in [(40, 50), (10, 20), (25, 30), (20, 25), (35, 34), (30, 30)] {
+        insert_write_range(&mut ranges, from, to);
+    }
+    assert_eq!(ranges, [(10, 30), (40, 50)]);
+    insert_write_range(&mut ranges, 28, 42);
+    assert_eq!(ranges, [(10, 50)]);
+    insert_write_range(&mut ranges, usize::MAX - 1, usize::MAX);
+    insert_write_range(&mut ranges, usize::MAX, usize::MAX);
+    assert_eq!(ranges, [(10, 50), (usize::MAX - 1, usize::MAX)]);
 }
 
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
