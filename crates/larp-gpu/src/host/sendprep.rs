@@ -186,7 +186,7 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// refresh followed by card copies closes them as that copy's writes).
 fn summary(
     hosts: &[&super::HostList],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    line: Option<(&[(usize, usize)], &super::CopyRangeIndex<'_>)>,
     textures: &mut TextureWrites,
 ) -> Summary {
     use super::Step;
@@ -218,13 +218,15 @@ fn summary(
                     s.reads.push((mine, from, to, K_REFRESH));
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
+                        && super::touches(w, from, to)
                     {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
+                        // Use the same immutable ownership snapshot for
+                        // all lists. Query the overlapping owners once.
+                        let before = s.writes.len();
+                        s.writes.extend(by.overlaps(from, to).filter(|&&(o, _, _)| o != mine)
+                            .map(|&(o, a, b)| (o, a.max(from), b.min(to))));
+                        if s.writes.len() != before {
+                            s.title_writes.push((from, to));
                         }
                     }
                 }
@@ -400,9 +402,10 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         written.extend_from_slice(&line.written);
         by_copy.extend_from_slice(&line.by_copy);
     }
+    let index = super::CopyRangeIndex::new(by_copy);
     let mut textures = TextureWrites::new();
     let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((written, by_copy)), &mut textures);
+        let mut summary = summary(hosts, Some((written, &index)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
