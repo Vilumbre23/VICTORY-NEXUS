@@ -821,6 +821,9 @@ pub(crate) struct Listed {
     pub(crate) shaders: Shaders,
     /// Validated subobjects in file order. An empty stream is distinct from no stream.
     state: Option<Rc<Stream>>,
+    // Replay selection may ask for the same key in the drawn, sibling and
+    // prediction passes. Cache only the key, not the decoded graphics state.
+    key: std::cell::OnceCell<String>,
 }
 
 #[cfg(test)]
@@ -915,9 +918,11 @@ impl Listed {
 
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
-        // Decode by value so key-only scans leave no Arc allocations behind.
-        let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
-        record_key(&self.shaders, graphics.as_ref())
+        self.key.get_or_init(|| {
+            // Decode by value so key-only scans leave no Arc allocations behind.
+            let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
+            record_key(&self.shaders, graphics.as_ref())
+        }).clone()
     }
 }
 
@@ -1022,7 +1027,7 @@ fn listed(body: &[u8], streams: &mut HashMap<Rc<[u8]>, Rc<Stream>>) -> Option<Li
     } else {
         None
     };
-    Some(Listed { shaders, state })
+    Some(Listed { shaders, state, key: std::cell::OnceCell::new() })
 }
 
 /// The records of a file's bytes, and the length up to the last whole one
@@ -1101,6 +1106,7 @@ mod stream_tests {
         let record = |mask: u32, stages: &[(&'static str, &str)]| Listed {
             shaders: stages.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
             state: Some(Stream::new(&subobject(9, &mask.to_le_bytes()))),
+            key: std::cell::OnceCell::new(),
         };
         let mesh = ("mesh", "0123456789abcdef");
         let pixel = ("pixel", "fedcba9876543210");
@@ -1189,6 +1195,8 @@ mod stream_tests {
         assert_eq!(records.len(), 2);
         assert!(Rc::ptr_eq(records[0].state.as_ref().unwrap(), records[1].state.as_ref().unwrap()));
         assert_ne!(records[0].key(), records[1].key());
+        assert_eq!(records[0].key.get().unwrap(), &records[0].key());
+        assert!(records[0].state.as_ref().unwrap().decoded.borrow().upgrade().is_none());
     }
 
     #[test]
