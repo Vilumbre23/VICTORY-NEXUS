@@ -11,7 +11,8 @@ param(
     [string]$Action = 'Prepare',
     [string]$GameExe = 'D:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe',
     [switch]$WithVice,
-    [switch]$TraceHitches
+    [switch]$TraceHitches,
+    [switch]$GateRetry
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -54,6 +55,8 @@ $env:LARP_UPSCALER_SCALE = '0.6666666666666666'
 $env:LARP_FRAME_GENERATION = '0'
 $env:LARP_SUSPEND_GRACE_SECONDS = '8'
 $env:LARP_SAVE_GRACE_SECONDS = '8'
+$env:LARP_NEXUS_PREWARM_INDIRECT = '1'
+if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
 $env:LARP_FRAME_GENERATOR = 'fsr'
 $env:LARP_FRAME_RATE = '60'
 $env:LARP_NO_MODS = '1'
@@ -96,8 +99,7 @@ if ($Action -eq 'Prepare') {
                 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
                 $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
                 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_loading_workers_are_fitted_and_survive_menu_exit')
-                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_bulk_promotion_preserves_rank_and_background_fifo')
+                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_')
                 Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
             } finally {
                 $env:RUSTFLAGS = $previous
