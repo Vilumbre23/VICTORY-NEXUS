@@ -10858,7 +10858,7 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::indirect_host_pipeline(self.pipeline as This) else {
             why("no ready host pipeline");
             #[cfg(feature = "diagnostics")]
             {

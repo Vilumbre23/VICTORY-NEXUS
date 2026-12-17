@@ -992,6 +992,27 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Indirect geometry gets a shared, bounded grace period for an already
+/// requested asynchronous PSO. Do not run it with a substituted pipeline.
+pub(crate) fn indirect_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    let made = make::ready_indirect(p);
+    if made.is_none() {
+        // Distinguish pending from a terminal shader/PSO refusal in Release.
+        // Bound this evidence by pipeline identity, not by draw count.
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 64 && seen.insert(p.key().to_owned()) {
+            drop(seen);
+            tracing::warn!(key = %p.key(), reason = ?make::missing(p), "NEXUS indirect pipeline unavailable");
+        }
+    }
+    made
+}
+
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
 pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {

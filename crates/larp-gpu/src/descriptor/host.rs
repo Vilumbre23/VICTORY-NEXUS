@@ -4016,6 +4016,12 @@ fn buffer_srv_on(
     // 16 bytes at or below its bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
+    if structured.NumElements == 0 {
+        // The console's empty descriptor is a deliberate null. Do not
+        // create element-grid aliases or ask the driver to refuse it.
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let element = match () {
         () if title_raw => 4,
@@ -4164,6 +4170,11 @@ fn buffer_uav_inner(
     force_raw: bool,
 ) -> MakeResult<MadeView> {
     use buffer_null as w;
+    // SAFETY: this path accepts only buffer UAV descriptions.
+    if unsafe { desc.Anonymous.Buffer }.NumElements == 0 {
+        null_buffer(w::NO_ELEMENTS);
+        return Ok(None);
+    }
     let Some(shadow) = crate::shadow::try_found(address, len)? else {
         null_buffer(w::NO_COPY);
         return Ok(None);

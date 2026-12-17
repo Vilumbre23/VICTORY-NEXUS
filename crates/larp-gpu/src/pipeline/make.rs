@@ -1042,6 +1042,42 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     result?.as_ref()
 }
 
+// At most one extra short asynchronous wait for indirect geometry in
+// an entire frame, shared by every recording/translation thread.
+// A late thread from an older frame must not reopen the budget.
+fn reserve_indirect_grace(last: &AtomicU64, frame: u64) -> bool {
+    let token = frame.saturating_add(1);
+    last.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |old| (old < token).then_some(token)).is_ok()
+}
+
+pub(super) fn ready_indirect(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = ready(p) {
+        return Some(made);
+    }
+    // No synchronous compilation here: ordinary ready() already queued
+    // the request. A terminal failure must never be retried on every draw.
+    static LAST_GRACE: AtomicU64 = AtomicU64::new(0);
+    if p.made.get().is_none() && p.is_async_geometry()
+        && reserve_indirect_grace(&LAST_GRACE, crate::frame::current())
+    {
+        let started = Instant::now();
+        until_made(p, Duration::from_millis(2));
+        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, started.elapsed().as_micros() as u64);
+    }
+    peek(p)
+}
+
+#[test]
+fn nexus_indirect_grace_is_shared_and_never_reopens_an_older_frame() {
+    let last = AtomicU64::new(0);
+    assert!(reserve_indirect_grace(&last, 0));
+    assert!(!reserve_indirect_grace(&last, 0));
+    assert!(reserve_indirect_grace(&last, 2));
+    assert!(!reserve_indirect_grace(&last, 1));
+    assert!(!reserve_indirect_grace(&last, 2));
+    assert!(reserve_indirect_grace(&last, 3));
+}
+
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     if p.culls() {
         wait_for(p, frame);
