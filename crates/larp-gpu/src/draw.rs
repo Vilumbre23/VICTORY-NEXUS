@@ -10808,7 +10808,26 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = |what: &str| {
+            // Keep actionable reasons in Release without logging every
+            // rejected draw or unboundedly collecting shader identifiers.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let group = match kind { 0 => 0, 1 => 1, 2 => 2, 10 => 3, _ => 4 };
+            let reason = match what {
+                "arguments outside title buffers" => 0,
+                "count outside title buffers" => 1,
+                "unaligned host argument or count offset" => 2,
+                "not bounded (no clamp, or arguments not 4-byte aligned)" => 3,
+                "no host signature" => 4,
+                "prepare failed" => 5,
+                _ => 6,
+            };
+            let bit = 1u64 << (group * 8 + reason);
+            if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::warn!(kind, reason = what, "NEXUS indirect execution rejected");
+            }
+        };
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
