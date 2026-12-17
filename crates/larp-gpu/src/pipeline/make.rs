@@ -308,6 +308,7 @@ impl PreloadChecks {
 }
 
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_LATE_REJECTED: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_CHECKS: PreloadChecks = PreloadChecks::new();
 
 pub(crate) fn resample_drawn_preloads() {
@@ -624,12 +625,17 @@ impl Pending {
         // A driver call can take long enough for the title or another
         // compiler to spend the earlier headroom. Recheck the speculative
         // decision before publishing an immutable resident PSO.
-        let keep_preload = keep_preload && (
-            !std::env::var_os("LARP_NEXUS_RECHECK_PRELOAD").is_some_and(|v| v == "1")
-            || effective_preload_floor(self.preload_tier()).is_some_and(|floor| {
-                avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= floor)
-            })
-        );
+        static RECHECK: OnceLock<bool> = OnceLock::new();
+        let keep_preload = if keep_preload && *RECHECK.get_or_init(|| {
+            std::env::var_os("LARP_NEXUS_RECHECK_PRELOAD").is_some_and(|v| v == "1")
+        }) && !effective_preload_floor(self.preload_tier()).is_some_and(|floor| {
+            avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= floor)
+        }) {
+            PRELOAD_LATE_REJECTED.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            keep_preload
+        };
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -2392,6 +2398,7 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+        preload_late_rejected = PRELOAD_LATE_REJECTED.load(Ordering::Relaxed),
         cut_preloads = CUTS.load(Ordering::Relaxed),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
