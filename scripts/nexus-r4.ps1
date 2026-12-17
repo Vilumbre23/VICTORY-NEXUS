@@ -115,9 +115,8 @@ function BlobInventory {
     $dir = "$root\cache\pipelines\blobs"
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "Native pipeline blob directory missing: $dir" }
     $entries = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($p in [IO.Directory]::EnumerateFiles($dir, '*', [IO.SearchOption]::AllDirectories)) {
-        $item = New-Object IO.FileInfo($p)
-        $entries.Add(('{0}|{1}|{2}' -f $p.Substring($dir.Length + 1), $item.Length, $item.LastWriteTimeUtc.Ticks))
+    foreach ($item in ([IO.DirectoryInfo]::new($dir)).EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
+        $entries.Add(('{0}|{1}|{2}' -f $item.FullName.Substring($dir.Length + 1), $item.Length, $item.LastWriteTimeUtc.Ticks))
     }
     if ($entries.Count -eq 0) { throw 'Native pipeline blob cache is empty.' }
     $entries.Sort([StringComparer]::Ordinal)
@@ -151,13 +150,24 @@ function Fingerprint {
     } | ConvertTo-Json -Depth 4 -Compress
 }
 if ($Action -eq 'Prepare') {
-    if ($FullTests) {
+    if ($FullTests -and (Test-Path -LiteralPath $exe)) {
         Push-Location $repo
+        $previous = $env:RUSTFLAGS
+        $oldLto = $env:CARGO_PROFILE_RELEASE_LTO
+        $oldUnits = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
         try {
+            $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+            $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
             Write-Host '=== FULL GPU AND HLE REGRESSION SUITES ===' -ForegroundColor Cyan
             Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc')
             Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc')
-        } finally { Pop-Location }
+        } finally {
+            $env:RUSTFLAGS = $previous
+            $env:CARGO_PROFILE_RELEASE_LTO = $oldLto
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $oldUnits
+            Pop-Location
+        }
     }
     if (!(Test-Path -LiteralPath $exe)) {
         if (Test-Path -LiteralPath $runtime) { throw "Incomplete runtime already exists: $runtime" }
@@ -170,8 +180,14 @@ if ($Action -eq 'Prepare') {
                 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
                 $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
                 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_')
-                Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
+                if ($FullTests) {
+                    Write-Host '=== FULL GPU AND HLE REGRESSION SUITES ===' -ForegroundColor Cyan
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc')
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc')
+                } else {
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_')
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
+                }
             } finally {
                 $env:RUSTFLAGS = $previous
                 $env:CARGO_PROFILE_RELEASE_LTO = $oldLto
