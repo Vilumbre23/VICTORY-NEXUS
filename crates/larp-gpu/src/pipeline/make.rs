@@ -164,7 +164,8 @@ fn effective_preload_floor(tier: u8) -> Option<u64> {
 fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     match headroom {
         Some((commit, phys)) => commit >= floor && phys >= floor,
-        None => true,
+        // An unavailable memory sample cannot authorize optional PSOs.
+        None => false,
     }
 }
 
@@ -5287,14 +5288,14 @@ mod tests {
         }
         assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
         assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
-        assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
     }
 
     #[test]
     fn pressure_trim_resamples_drawn_without_reopening_an_unsafe_interval() {
         let checks = PreloadChecks::new();
         let floor = PRELOAD_DRAWN_FLOOR_BYTES;
-        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || None));
+        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || Some((8 * GIB, 8 * GIB))));
         assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, 1646 << 20))));
         checks.resample_drawn();
         assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor))));
@@ -5508,6 +5509,6 @@ mod tests {
         assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
     }
 }
