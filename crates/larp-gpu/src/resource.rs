@@ -3573,12 +3573,23 @@ mod placed_mip_tests {
         let stride = 256 * host.Height as usize;
         let mut upload = vec![0; stride * usize::from(host.DepthOrArraySize)];
         let allocated = upload.len() as u64;
+        let parts = std::slice::from_ref(&part);
+        // The last padded byte must fit too; rejecting the span must
+        // happen before any writes to the upload allocation.
+        assert!(!crate::texture::detile_into(
+            &layout,
+            &tiled,
+            upload.as_mut_ptr(),
+            allocated - 1,
+            parts
+        ));
+        assert!(upload.iter().all(|&byte| byte == 0));
         assert!(crate::texture::detile_into(
             &layout,
             &tiled,
             upload.as_mut_ptr(),
             allocated,
-            &[part]
+            parts
         ));
         for (z, slice) in upload.chunks_exact(stride).enumerate() {
             assert_eq!(slice[0], (z + 1) as u8);
