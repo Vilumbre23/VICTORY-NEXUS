@@ -623,17 +623,51 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Full padded byte span used by the CPU detiler, not just the bytes
+/// reported by GetCopyableFootprints (which may omit final row padding).
+pub(crate) fn padded_footprint_end(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<u64> {
+    let pitch = u64::from(f.Footprint.RowPitch);
+    let depth = u64::from(f.Footprint.Depth);
+    if pitch == 0 || rows == 0 || depth == 0 {
+        return None;
+    }
+    let end = f.Offset.checked_add(pitch.checked_mul(u64::from(rows))?.checked_mul(depth)?)?;
+    (end <= isize::MAX as u64).then_some(end)
+}
+
+#[test]
+fn nexus_padded_footprint_accounts_for_last_row_and_overflow() {
+    let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    f.Offset = 512;
+    f.Footprint.RowPitch = 256;
+    f.Footprint.Depth = 2;
+    assert_eq!(padded_footprint_end(&f, 3), Some(2048));
+    assert_eq!(padded_footprint_end(&f, 0), None);
+    f.Offset = u64::MAX - 64;
+    assert_eq!(padded_footprint_end(&f, 3), None);
+    f.Offset = 0;
+    f.Footprint.RowPitch = u32::MAX;
+    f.Footprint.Depth = u32::MAX;
+    assert_eq!(padded_footprint_end(&f, u32::MAX), None);
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, allocated: u64, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if data.is_null() || allocated > isize::MAX as u64 || parts.iter().any(|p| {
+        padded_footprint_end(&p.footprint, p.rows).is_none_or(|end| end > allocated)
+    }) {
+        once!(allocated, "texture: invalid padded upload footprint");
+        return false;
+    }
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        // SAFETY: all padded spans were checked against the allocation.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
