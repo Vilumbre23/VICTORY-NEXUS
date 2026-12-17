@@ -13771,7 +13771,7 @@ impl HostList {
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let room = len.checked_next_multiple_of(256)?;
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
@@ -14136,7 +14136,7 @@ impl HostList {
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(words as u64 * 4, true, 16)?;
+        let (place, gpu, data) = self.scratch_at((words as u64).checked_mul(4)?, true, 16)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
@@ -14154,21 +14154,22 @@ impl HostList {
         let host = host()?;
         self.mark_dirty(DIRTY_SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(align);
+        let len = len.max(1).checked_next_multiple_of(align)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len.next_multiple_of(256))?;
+            let allocated = len.checked_next_multiple_of(256)?;
+            let (buffer, data) = scratch_buffer(host, allocated)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, allocated);
             return Some((place, gpu, data));
         }
         // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
-        let mut at = s.used.next_multiple_of(align);
+        let mut at = s.used.checked_next_multiple_of(align)?;
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len() && at.checked_add(len).is_none_or(|end| end > s.chunks[s.current].1) {
             (s.current, s.used) = (s.current + 1, 0);
             at = 0;
         }
@@ -14184,7 +14185,7 @@ impl HostList {
             at = 0;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        s.used = at + len;
+        s.used = at.checked_add(len)?;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -14396,7 +14397,8 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
+        if size == 0 { return None; }
+        let at = self.deferred().indirect_used.checked_next_multiple_of(4)?;
         let end = at.checked_add(size)?;
         let buffer = self.indirect_scratch(end)?;
         self.deferred().indirect_used = end;
