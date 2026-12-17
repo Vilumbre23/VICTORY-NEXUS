@@ -17539,11 +17539,22 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_at(pool, size, 0)
+    }
+
+    /// Reserve an aligned prefix for alternate typed-buffer grids without
+    /// moving any title address relative to the main buffer.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_heap_at(&self, pool: Pool, size: u64, base: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        if !base.is_multiple_of(1 << 16) {
+            return None;
+        }
+        let heap_size = size.max(1).checked_add(base)?;
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: heap_size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17562,7 +17573,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, base, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
