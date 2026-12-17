@@ -1665,6 +1665,101 @@ fn quad_key(key: &str) -> String {
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
+// Unlike replacing Pending::made, retiring an exclusively map-owned
+// object cannot invalidate a borrowed host PSO or a title pipeline handle.
+// Protect all previously drawn/bake/cull/compute pipelines. Under severe
+// pressure an unused shadow PSO may also be recovered from its disk blob.
+fn trim_tier(tier: u8, headroom: u64) -> bool {
+    matches!(tier, TIER_NO_DEPTH_OTHER | TIER_PREDICTED)
+        || (tier == TIER_NO_DEPTH_SHADOW && headroom < (1536 << 20))
+}
+
+fn can_trim(p: &Arc<Pending>, owners: usize, headroom: u64) -> bool {
+    Arc::strong_count(p) == owners
+        && Arc::weak_count(p) == 0
+        && p.asked.load(Ordering::Acquire) == u64::MAX
+        && !p.computes()
+        && trim_tier(p.preload_tier(), headroom)
+        && matches!(p.made.get(), Some(Some(_)))
+}
+
+fn trim_unused_preloads(headroom: u64) -> usize {
+    // Snapshot candidates, then validate the persistent copies without
+    // holding SHARED. The second ownership check closes the creation race.
+    let candidates: Vec<_> = {
+        let Ok(shared) = SHARED.try_lock() else { return 0 };
+        let Some(map) = shared.as_ref() else { return 0 };
+        map.values().filter(|p| can_trim(p, 1, headroom)).take(32).cloned().collect()
+    };
+    let mut retired = 0;
+    for p in candidates {
+        if recovering_preloads() || waiting() != 0 {
+            break;
+        }
+        if !super::manifest::expected(p.key()).is_some_and(|name| super::blobs::valid_payload(&name)) {
+            continue;
+        }
+        let removed = {
+            let Ok(mut shared) = SHARED.try_lock() else { continue };
+            let Some(map) = shared.as_mut() else { continue };
+            if map.get(p.key()).is_some_and(|current| Arc::ptr_eq(current, &p) && can_trim(current, 2, headroom)) {
+                map.remove(p.key())
+            } else {
+                None
+            }
+        };
+        // COM destruction and driver work happen outside SHARED.
+        if let Some(old) = removed {
+            retired += 1;
+            drop(old);
+        }
+    }
+    retired
+}
+
+fn start_nexus_trim_worker() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if !std::env::var_os("LARP_NEXUS_TRIM_UNUSED").is_some_and(|v| v == "1") {
+            return;
+        }
+        let worker = std::thread::Builder::new().name("nexus-unused-pso-trim".into()).spawn(|| {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+            // SAFETY: only the priority of this maintenance thread changes.
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE); }
+            let mut low = false;
+            let mut total = 0usize;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                if recovering_preloads() || waiting() != 0 {
+                    low = false;
+                    continue;
+                }
+                let Some((commit, physical)) = avail_memory_headroom() else {
+                    low = false;
+                    continue;
+                };
+                let headroom = commit.min(physical);
+                let pressure = headroom < (2u64 << 30);
+                if low && pressure {
+                    let count = trim_unused_preloads(headroom);
+                    total += count;
+                    if count != 0 {
+                        tracing::info!(count, total, headroom_mb = headroom >> 20,
+                            "NEXUS pipelines: retired unused speculative PSOs with verified disk blobs");
+                    }
+                    // Give the driver and OS time to reclaim the pages.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                low = pressure;
+            }
+        });
+        if let Err(error) = worker {
+            tracing::warn!(%error, "NEXUS: could not start unused pipeline maintenance");
+        }
+    });
+}
+
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2286,6 +2381,7 @@ pub fn wait_until_all_made() {
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    start_nexus_trim_worker();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -4915,6 +5011,17 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn nexus_trim_never_targets_draw_history_or_compute_tiers() {
+        for headroom in [0, 1 << 30, 2 << 30, 8 << 30] {
+            assert!(!trim_tier(TIER_DRAWN, headroom));
+            assert!(!trim_tier(TIER_NONE, headroom));
+            assert!(trim_tier(TIER_NO_DEPTH_OTHER, headroom));
+            assert!(trim_tier(TIER_PREDICTED, headroom));
+            assert_eq!(trim_tier(TIER_NO_DEPTH_SHADOW, headroom), headroom < (1536 << 20));
+        }
     }
 
     #[test]
