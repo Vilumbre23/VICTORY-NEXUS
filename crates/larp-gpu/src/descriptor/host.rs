@@ -2194,12 +2194,20 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
         // SAFETY: a live resource.
         let resource = unsafe { buffer.GetDesc() };
-        let Some(elements) = raw_root_elements(offset, len, resource.Width)
-            .filter(|_| resource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        else {
+        if resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_at(index);
+            return;
+        }
+        self.raw_at_width(index, buffer, offset, len, resource.Width);
+    }
+
+    /// For callers already holding the actual width of a known host buffer.
+    pub(crate) fn raw_at_width(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, width: u64) {
+        let Some(host) = host() else { return };
+        let Some(elements) = raw_root_elements(offset, len, width) else {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
             return;
@@ -2217,7 +2225,7 @@ impl HostHeap {
                 },
             },
         };
-        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, resource.Width, self.write_cpu(index)) {
+        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, width, self.write_cpu(index)) {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
             return;

@@ -8736,7 +8736,7 @@ impl State {
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias));
+                    host.raw_at_width(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias), copy.host_shape().0);
                     self.fed_table_srv_cache.insert(fed_key, (slot, bias));
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -8903,11 +8903,12 @@ impl State {
                     let bias = (offset & 15) as u32;
                     if offset >= u64::from(bias) {
                         let slot = self.single(heap_key, host)?;
-                        host.raw_at(
+                        host.raw_at_width(
                             slot,
                             &shadow.buffer,
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
+                            shadow.host_shape().0,
                         );
                         return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                     }
@@ -9941,7 +9942,7 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, buffer, 0, width);
+                host.raw_at_width(view, buffer, 0, width);
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
