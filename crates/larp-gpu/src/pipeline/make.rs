@@ -1467,10 +1467,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump_requested(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -2968,6 +2965,20 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
     }
 
+    // Move the existing request instead of cloning it into the lane. A
+    // lasting bake can be bumped repeatedly while workers are occupied.
+    fn bump_requested(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if let Some(at) = self.requested.iter().position(|entry| Arc::ptr_eq(entry, p)) {
+            if at != 0 {
+                let entry = self.requested.remove(at).expect("position is in the lane");
+                self.requested.push_front(entry);
+            }
+        }
+    }
+
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
         let p = std::iter::from_fn(|| self.requested.pop_front())
@@ -4455,6 +4466,28 @@ mod tests {
         assert_eq!(queue.push(&p, REQUESTED), Some(true));
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn repeated_urgent_bumps_move_one_request_without_growing_the_lane() {
+        let mut queue = Queue::new();
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        for p in [&a, &b, &c] {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        for _ in 0..1000 {
+            queue.bump_requested(&c);
+            queue.bump_requested(&b);
+            assert_eq!(queue.requested.len(), 3);
+        }
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &b));
+        queue.bump_requested(&b);
+        assert_eq!(queue.requested.len(), 2);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &a));
+        assert!(queue.pop_requested(0).is_none());
     }
 
     #[test]
