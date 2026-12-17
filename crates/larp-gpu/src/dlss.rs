@@ -1181,6 +1181,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     if upscaler == DLSS && std::env::var_os("LARP_NEXUS_PREWARM_SHARPEN").is_some_and(|v| v == "1") {
         crate::sharpen::prewarm_context(ctx.flags & FFX_HDR != 0);
     }
+    if upscaler == DLSS && std::env::var_os("LARP_NEXUS_PREWARM_DLSS").is_some_and(|v| v == "1") {
+        prewarm_context_sr(&ctx);
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1493,6 +1496,83 @@ fn feature_request(
         auto_exposure,
         packed: None,
     }
+}
+
+// Only speculate when the selected active size agrees with the context's
+// exact maximum and exposure mode. A context with dynamic-size ambiguity
+// takes the normal first-dispatch path, as does any incompatible request.
+fn context_sr_request(console: Console, maximum: [u32; 2], output: [u32; 2],
+    scale: f32, auto_exposure: bool) -> Option<FeatureRequest> {
+    if !auto_exposure || !scale.is_finite() || !(0.33..1.0).contains(&scale)
+        || maximum.contains(&0) || output.contains(&0)
+        || output.iter().any(|&n| n > 16384)
+    {
+        return None;
+    }
+    let (w, h) = scaled_size(output[0] as i32, output[1] as i32, scale, DLSS);
+    let render = [w as u32, h as u32];
+    if render != maximum {
+        return None;
+    }
+    Some(feature_request(console, None, maximum, render, output, true))
+}
+
+// Opt-in trial. No title resource is referenced by this initialization
+// list. Publish only after its fence has completed; never expose a feature
+// whose initialization is still pending on the GPU.
+fn prewarm_context_sr(ctx: &Context) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE,
+        ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList,
+    };
+    let Some(request) = context_sr_request(crate::console::current(), ctx.max_render,
+        ctx.max_upscale, f32::from_bits(selection() as u32), ctx.flags & FFX_AUTO_EXPOSURE != 0)
+    else { return };
+    if !crate::pipeline::avail_memory_headroom().is_some_and(|(c, p)| c.min(p) >= (3u64 << 30))
+        || !crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+    {
+        return;
+    }
+    let (Some(host), Some(ngx)) = (crate::host::host(), NGX.get()) else { return };
+    let started = Instant::now();
+    // SAFETY: private allocator/list/fence on the same device as NGX.
+    let objects = unsafe {
+        (|| -> windows::core::Result<_> {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((allocator, list, fence))
+        })()
+    };
+    let Ok((_allocator, list, fence)) = objects else { return };
+    let feature = {
+        let _held = lock();
+        make_feature(ngx, ctx, list.as_raw(), request).map(Arc::new)
+    };
+    let Some(feature) = feature else { return };
+    // SAFETY: the private list has not yet been submitted.
+    if unsafe { list.Close() }.is_err() {
+        return;
+    }
+    if let Err(error) = host.run_own(&list, &fence, 1) {
+        // Execute may have succeeded before Signal failed. Never free
+        // the feature or allocator with an untracked submission.
+        crate::host::fail(format_args!("DLSS context prewarm submission failed ({error})"));
+    }
+    let submitted = Instant::now();
+    loop {
+        // SAFETY: a live fence belonging exclusively to this list.
+        let value = unsafe { fence.GetCompletedValue() };
+        if value == u64::MAX || submitted.elapsed() >= Duration::from_secs(30) {
+            crate::host::fail(format_args!("DLSS context prewarm fence failed or timed out"));
+        }
+        if value >= 1 { break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).install_standby(&Some(feature));
+    tracing::info!(ms = started.elapsed().as_secs_f64() * 1000.0,
+        "NEXUS DLSS: SR feature initialized and fenced at context creation");
 }
 
 struct FeatureSlot<T = Feature> {
@@ -2700,6 +2780,17 @@ mod tests {
         assert!(Arc::ptr_eq(&old, &original));
         assert!(Arc::ptr_eq(slot.feature.as_ref().unwrap(), &next));
         assert!(slot.refused.is_none());
+    }
+
+    #[test]
+    fn nexus_context_prewarm_requires_exact_selected_dimensions_and_exposure() {
+        let request = super::context_sr_request(Console::SeriesS, [1280,720], [1920,1080], 2.0/3.0, true).unwrap();
+        assert_eq!(request.render, [1280,720]);
+        assert_eq!(request.output, [1920,1080]);
+        assert_eq!(request.quality, 2);
+        assert!(super::context_sr_request(Console::SeriesS, [1920,1080], [1920,1080], 2.0/3.0, true).is_none());
+        assert!(super::context_sr_request(Console::SeriesS, [1280,720], [1920,1080], 2.0/3.0, false).is_none());
+        assert!(super::context_sr_request(Console::SeriesS, [1920,1080], [1920,1080], 1.0, true).is_none());
     }
 
     #[test]
