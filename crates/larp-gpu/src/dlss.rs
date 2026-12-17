@@ -1178,6 +1178,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS && std::env::var_os("LARP_NEXUS_PREWARM_SHARPEN").is_some_and(|v| v == "1") {
+        crate::sharpen::prewarm_context(ctx.flags & FFX_HDR != 0);
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
