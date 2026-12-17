@@ -14301,10 +14301,7 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
+        let alloc = indirect_scratch_capacity(prev, needed)?;
         // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
         // of it before the execution it is for fetches there.
         let host = host()?;
@@ -14335,8 +14332,9 @@ impl HostList {
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
+        let end = at.checked_add(size)?;
+        let buffer = self.indirect_scratch(end)?;
+        self.deferred().indirect_used = end;
         Some((buffer, at))
     }
 
@@ -20019,4 +20017,22 @@ fn nexus_copy_range_index_matches_linear_overlap_queries() {
         }
         assert_eq!(index.overlaps(5, 5).count(), 0);
     }
+}
+
+// Align without panicking or wrapping even if a corrupt record requests
+// a huge scratch span. A failed speculative doubling can still use the
+// exact required capacity when that capacity is representable.
+fn indirect_scratch_capacity(previous: u64, required: u64) -> Option<u64> {
+    const ALIGN: u64 = 64 << 10;
+    let exact = required.max(ALIGN).checked_next_multiple_of(ALIGN)?;
+    Some(previous.checked_mul(2).and_then(|n| n.max(exact).checked_next_multiple_of(ALIGN)).unwrap_or(exact))
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_indirect_scratch_capacity_does_not_wrap() {
+    assert_eq!(indirect_scratch_capacity(0, 1), Some(65536));
+    assert_eq!(indirect_scratch_capacity(65536, 65537), Some(131072));
+    assert_eq!(indirect_scratch_capacity(u64::MAX, 65537), Some(131072));
+    assert_eq!(indirect_scratch_capacity(0, u64::MAX), None);
 }
