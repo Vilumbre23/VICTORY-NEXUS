@@ -3905,6 +3905,18 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
+// The fed heap may cover multiple neighboring title allocations. Its
+// containment test alone is not proof that a view stays in its own buffer.
+fn fed_view_span(base: u64, width: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    if element == 0 || count == 0 { return None; }
+    let offset = first.checked_mul(element)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    if offset.checked_add(bytes)? > width { return None; }
+    let read = base.checked_add(offset)?;
+    read.checked_add(bytes)?;
+    Some((read, bytes))
+}
+
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
@@ -3919,9 +3931,8 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = b.FirstElement.checked_mul(element)
-        .and_then(|offset| base.checked_add(offset)).ok_or(NotFed::Outside)?;
-    let bytes = u64::from(b.NumElements).checked_mul(element).ok_or(NotFed::Outside)?;
+    let (read, bytes) = fed_view_span(base, width, b.FirstElement, b.NumElements, element)
+        .ok_or(NotFed::Outside)?;
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
@@ -5550,6 +5561,15 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    #[test]
+    fn nexus_fed_view_respects_title_allocation_even_inside_larger_heap() {
+        assert_eq!(fed_view_span(0x1000, 64, 4, 12, 4), Some((0x1010, 48)));
+        assert!(fed_view_span(0x1000, 64, 4, 13, 4).is_none());
+        assert!(fed_view_span(0x1000, 64, u64::MAX, 1, 4).is_none());
+        assert!(fed_view_span(u64::MAX - 3, 64, 0, 1, 4).is_none());
+        assert!(fed_view_span(0x1000, 64, 0, 0, 4).is_none());
     }
 
     #[test]
