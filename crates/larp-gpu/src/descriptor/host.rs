@@ -2195,7 +2195,15 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: a live resource.
+        let resource = unsafe { buffer.GetDesc() };
+        let Some(elements) = raw_root_elements(offset, len, resource.Width)
+            .filter(|_| resource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        else {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_at(index);
+            return;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -2449,7 +2457,20 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: a live resource.
+        let resource = unsafe { buffer.GetDesc() };
+        if !resource.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            null_buffer(buffer_null::NOT_WRITABLE);
+            self.null_raw_uav_at(index);
+            return;
+        }
+        let Some(elements) = raw_root_elements(offset, len, resource.Width)
+            .filter(|_| resource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        else {
+            null_buffer(buffer_null::RAW_REFUSED);
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -3640,6 +3661,15 @@ pub(super) fn shifts_line(frames: f64) {
     tracing::debug!(
         "  raw view shifts per frame: {stored:.0} stored to the heap's table, {same:.0} left as the slot's shift was already"
     );
+}
+
+// Raw root-view emulation must not round an empty range up to one dword,
+// silently round a misaligned start down, or describe bytes outside its buffer.
+fn raw_root_elements(offset: u64, len: u64, width: u64) -> Option<u32> {
+    if !offset.is_multiple_of(16) || len < 4 || offset.checked_add(len)? > width {
+        return None;
+    }
+    u32::try_from(len / 4).ok()
 }
 
 /// Whether the host accepts a buffer view with these fields of a buffer of
@@ -5593,6 +5623,18 @@ mod tests {
         assert!(fed_view_span(0x1000, 64, u64::MAX, 1, 4).is_none());
         assert!(fed_view_span(u64::MAX - 3, 64, 0, 1, 4).is_none());
         assert!(fed_view_span(0x1000, 64, 0, 0, 4).is_none());
+    }
+
+    #[test]
+    fn nexus_raw_root_views_do_not_expand_or_wrap_ranges() {
+        assert_eq!(raw_root_elements(16, 16, 32), Some(4));
+        assert_eq!(raw_root_elements(16, 7, 23), Some(1));
+        assert_eq!(raw_root_elements(16, 17, 32), None);
+        assert_eq!(raw_root_elements(4, 16, 32), None);
+        assert_eq!(raw_root_elements(0, 0, 32), None);
+        assert_eq!(raw_root_elements(0, 3, 32), None);
+        assert_eq!(raw_root_elements(u64::MAX - 15, 16, u64::MAX), None);
+        assert_eq!(raw_root_elements(0, (u64::from(u32::MAX) + 1) * 4, u64::MAX), None);
     }
 
     #[test]
