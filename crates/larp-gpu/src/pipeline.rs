@@ -252,7 +252,14 @@ impl Shader {
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache within the warm-byte budget. `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with_limit(quad, fallback, &reload_dxil, 256 << 20)
+        self.dxil_bytes_with_limit(quad, fallback, &reload_dxil, || {
+            // Only evaluated after a cold disk reload, not on every PSO.
+            if make::avail_memory_headroom().is_some_and(|(commit, ram)| commit.min(ram) >= (3u64 << 30)) {
+                256 << 20
+            } else {
+                0
+            }
+        })
     }
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
@@ -265,9 +272,9 @@ impl Shader {
     }
     #[cfg(test)]
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with_limit(quad, fallback, reload, 0)
+        self.dxil_bytes_with_limit(quad, fallback, reload, || 0)
     }
-    fn dxil_bytes_with_limit(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>, limit: u64) -> Option<Arc<[u8]>> {
+    fn dxil_bytes_with_limit(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>, limit: impl FnOnce() -> u64) -> Option<Arc<[u8]>> {
         use std::sync::atomic::Ordering::Relaxed;
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
         let mut resident = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,6 +289,7 @@ impl Shader {
         // slice allocation remains after the next maintenance pass.
         let bytes = reload(&self.container, quad)?;
         let len = bytes.len() as u64;
+        let limit = limit();
         if len != 0 && KEPT[3].fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&end| end <= limit)).is_ok() {
             KEPT[2].fetch_add(1, Relaxed);
             *resident = Some(Arc::clone(&bytes));
@@ -616,7 +624,13 @@ fn shed_slot(
     if probe(container, quad).as_deref() != Some(&held[..]) {
         return None;
     }
-    let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut slot = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+    // The disk comparison was outside this lock. A concurrent shed/reload
+    // may have installed a different allocation in the meantime.
+    if !slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &held)) {
+        return None;
+    }
+    let taken = slot.take()?;
     let len = taken.len() as u64;
     KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
@@ -1706,14 +1720,29 @@ mod shed_tests {
             Some(Arc::from(&[1u8, 2][..]))
         };
         let limit = kept()[3] + 2;
-        let a = s.dxil_bytes_with_limit(false, false, &reload, limit).unwrap();
-        let b = s.dxil_bytes_with_limit(false, false, &reload, limit).unwrap();
+        let a = s.dxil_bytes_with_limit(false, false, &reload, || limit).unwrap();
+        let b = s.dxil_bytes_with_limit(false, false, &reload, || limit).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(calls.get(), 1);
         drop(a);
         drop(b);
         assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(2));
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_disk_probe_cannot_evict_a_newly_reloaded_slot() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"race", Some(translated(vec![1, 2], false)), None);
+        let old_probe = |_: &[u8], _: bool| {
+            assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
+            let limit = kept()[3] + 2;
+            assert!(s.dxil_bytes_with_limit(false, false, &|_, _| Some(Arc::from(&[1u8, 2][..])), || limit).is_some());
+            Some(vec![1, 2])
+        };
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &old_probe), None);
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
+        rebalance(s.translated().unwrap());
     }
 
     #[test]
