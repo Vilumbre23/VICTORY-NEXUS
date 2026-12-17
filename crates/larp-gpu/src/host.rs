@@ -5021,6 +5021,11 @@ impl Deferred {
 }
 
 impl Deferred {
+    fn alias_source_changed(&mut self, placed: usize, source: usize) -> bool {
+        self.textures.insert(placed);
+        self.alias_sources.insert(placed, source) != Some(source)
+    }
+
     fn note_gpu_write(&mut self, address: usize, len: usize) {
         let end = address.saturating_add(len);
         if address >= end {
@@ -14514,9 +14519,7 @@ impl HostList {
     /// An alias view must be populated on its first use and whenever the
     /// source changes, including A -> B -> A in the same recording.
     pub(crate) fn alias_source_changed(&self, placed: usize, source: usize) -> bool {
-        let mut deferred = self.deferred();
-        deferred.textures.insert(placed);
-        deferred.alias_sources.insert(placed, source) != Some(source)
+        self.deferred().alias_source_changed(placed, source)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -19798,6 +19801,21 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+
+    #[test]
+    fn alias_source_changes_are_local_to_each_view_and_reset() {
+        let mut deferred = Deferred::default();
+        assert!(deferred.alias_source_changed(1, 10));
+        assert!(!deferred.alias_source_changed(1, 10));
+        assert!(deferred.alias_source_changed(2, 10));
+        assert!(deferred.alias_source_changed(1, 20));
+        assert!(!deferred.alias_source_changed(2, 10));
+        assert!(deferred.alias_source_changed(1, 10));
+        deferred.clear();
+        assert!(deferred.textures.is_empty());
+        assert!(deferred.alias_sources.is_empty());
+        assert!(deferred.alias_source_changed(1, 10));
     }
 
     #[test]
