@@ -167,13 +167,57 @@ struct AliasKey {
     source: usize,
 }
 
-impl AliasKey {
-    fn mentions(self, resource: usize) -> bool {
-        self.placed == resource || self.source == resource
+// Most resource releases have no alias plan at all. Index both endpoints
+// so ordinary texture/buffer destruction does not scan the entire cache.
+struct AliasPlans<T> {
+    plans: HashMap<AliasKey, T>,
+    endpoints: HashMap<usize, Vec<AliasKey>>,
+}
+
+impl<T> AliasPlans<T> {
+    fn new() -> Self {
+        Self { plans: HashMap::new(), endpoints: HashMap::new() }
+    }
+
+    fn get(&self, key: &AliasKey) -> Option<&T> {
+        self.plans.get(key)
+    }
+
+    fn insert(&mut self, key: AliasKey, plan: T) {
+        // Called with the cache lock held, only after a miss.
+        debug_assert!(!self.plans.contains_key(&key));
+        self.plans.insert(key, plan);
+        self.endpoints.entry(key.placed).or_default().push(key);
+        if key.source != key.placed {
+            self.endpoints.entry(key.source).or_default().push(key);
+        }
+    }
+
+    fn remove_resource(&mut self, resource: usize) -> Vec<T> {
+        let Some(keys) = self.endpoints.remove(&resource) else { return Vec::new() };
+        let mut retired = Vec::with_capacity(keys.len());
+        for key in keys {
+            let other = if key.placed == resource { key.source } else { key.placed };
+            if other != resource {
+                let empty = if let Some(keys) = self.endpoints.get_mut(&other) {
+                    keys.retain(|&k| k != key);
+                    keys.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.endpoints.remove(&other);
+                }
+            }
+            if let Some(plan) = self.plans.remove(&key) {
+                retired.push(plan);
+            }
+        }
+        retired
     }
 }
 
-static THROUGH: Mutex<Option<HashMap<AliasKey, Arc<AliasPlan>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<AliasPlans<Arc<AliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -201,7 +245,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let key = AliasKey { placed: placed as usize, source: source as usize };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = map.get_or_insert_with(AliasPlans::new);
         match map.get(&key) {
             Some(plan) => plan.clone(),
             None => {
@@ -491,16 +535,7 @@ pub(crate) fn forget(resource: usize) {
     // plans even while the destination is still alive.
     let retired = {
         let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        if let Some(through) = through.as_mut() {
-            let keys: Vec<_> = through.keys().copied().filter(|key| key.mentions(resource)).collect();
-            for key in keys {
-                if let Some(plan) = through.remove(&key) {
-                    retired.push(plan);
-                }
-            }
-        }
-        retired
+        through.as_mut().map_or_else(Vec::new, |plans| plans.remove_resource(resource))
     };
     drop(retired);
 }
@@ -735,13 +770,22 @@ mod nexus_alias_tests {
     fn alias_plans_distinguish_sources_and_invalidate_both_ends() {
         let a = AliasKey { placed: 1, source: 2 };
         let b = AliasKey { placed: 1, source: 3 };
-        let mut plans = HashMap::from([(a, 2), (b, 3)]);
+        let mut plans = AliasPlans::new();
+        plans.insert(a, 2);
+        plans.insert(b, 3);
         assert_eq!(plans.get(&a), Some(&2));
         assert_eq!(plans.get(&b), Some(&3));
-        plans.retain(|key, _| !key.mentions(2));
-        assert!(!plans.contains_key(&a));
-        assert!(plans.contains_key(&b));
-        plans.retain(|key, _| !key.mentions(1));
-        assert!(plans.is_empty());
+        assert!(plans.remove_resource(999).is_empty());
+        assert_eq!(plans.remove_resource(2), [2]);
+        assert!(plans.get(&a).is_none());
+        assert!(plans.get(&b).is_some());
+        assert_eq!(plans.remove_resource(1), [3]);
+        assert!(plans.plans.is_empty());
+        assert!(plans.endpoints.is_empty());
+        plans.insert(a, 4);
+        plans.insert(b, 5);
+        assert_eq!(plans.remove_resource(1), [4, 5]);
+        assert!(plans.plans.is_empty());
+        assert!(plans.endpoints.is_empty());
     }
 }
