@@ -7100,6 +7100,9 @@ fn blocked_by_steps(
     if written.is_empty() {
         return None;
     }
+    // Keep one lazy ownership index for this snapshot. The relay may
+    // publish a different snapshot on the next predicate invocation.
+    let owners = CopyRangeIndex::new(by_copy);
     let mut read = None;
     for t in items {
         if t.kind == CardKind::Run {
@@ -7115,7 +7118,8 @@ fn blocked_by_steps(
             CardKind::Fill if !on_card() && overlaps() => Some(16),
             CardKind::Read if t.shadow_ptr == 0 => overlaps().then_some(16),
             CardKind::Read | CardKind::Refresh if (t.kind == CardKind::Read || !on_card())
-                && touches_other(written, by_copy, t.shadow_ptr, t.from, t.to) => Some(17),
+                && overlaps()
+                && owners.overlaps(t.from, t.to).any(|&(owner, _, _)| owner != t.shadow_ptr) => Some(17),
             _ => None,
         };
     }
