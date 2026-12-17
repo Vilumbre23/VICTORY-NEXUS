@@ -527,6 +527,12 @@ pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
+    // In the explicit offline command, verify the payload before allowing
+    // either the manifest or the description path to skip creation.
+    // Gameplay keeps the fast index; real PSO loads validate the blob.
+    if super::make::offline_replay() {
+        return valid_payload(name);
+    }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
         return disk_index(dir).contains(&key);
