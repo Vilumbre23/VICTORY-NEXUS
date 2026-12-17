@@ -553,7 +553,7 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     fn address(self, len: u64) -> Option<u64> {
-        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+        if self.base == 0 || !self.base.is_multiple_of(4) || self.offset.checked_add(len)? > self.width {
             return None;
         }
         let at = self.base.checked_add(self.offset)?;
@@ -1075,6 +1075,15 @@ mod guarded_tests {
         let empty = records((0, 16, 0), end, None).unwrap();
         assert_eq!((empty.address, empty.bytes), (0x2010, 0));
         assert!(records((0, 16, 0), Buffer { offset: 20, ..end }, None).is_none());
+    }
+
+    #[test]
+    fn nexus_indirect_rejects_misaligned_argument_and_counter_base() {
+        let args = Buffer { base: 0x1000, width: 64, offset: 0 };
+        let count = Buffer { base: 0x2000, width: 4, offset: 0 };
+        assert!(records((2, 12, 1), args, Some(count)).is_some());
+        assert!(records((2, 12, 1), Buffer { base: 0x1002, ..args }, None).is_none());
+        assert!(records((2, 12, 1), args, Some(Buffer { base: 0x2002, ..count })).is_none());
     }
 
     #[test]
