@@ -6637,37 +6637,52 @@ fn plan_cpu_fill(plan: &mut FastMap<usize, Planned>, step: &CardStep) {
 // owner zero. Small snapshots still use the original linear path.
 struct CopyRangeIndex<'a> {
     ranges: &'a [(usize, usize, usize)],
-    ordered: Vec<(usize, usize, usize)>,
-    max_end: Vec<usize>,
+    // Construct only when an actual overlapping refresh or copy asks for
+    // ownership. Submissions with no such queries need no sorting or allocation.
+    sorted: std::cell::OnceCell<(Vec<(usize, usize, usize)>, Vec<usize>)>,
 }
 
 impl<'a> CopyRangeIndex<'a> {
     fn new(ranges: &'a [(usize, usize, usize)]) -> Self {
-        let mut index = Self { ranges, ordered: Vec::new(), max_end: Vec::new() };
-        if ranges.len() >= 32 {
-            index.ordered.extend_from_slice(ranges);
-            index.ordered.sort_unstable_by_key(|&(_, a, b)| (a, b));
-            let mut end = 0;
-            for &(_, _, b) in &index.ordered {
-                end = end.max(b);
-                index.max_end.push(end);
-            }
-        }
-        index
+        Self { ranges, sorted: std::cell::OnceCell::new() }
     }
 
     fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, usize)> {
         let candidates = if from >= to {
             &self.ranges[..0]
-        } else if self.ordered.is_empty() {
+        } else if self.ranges.len() < 32 {
             self.ranges
         } else {
-            let start = self.max_end.partition_point(|&end| end <= from);
-            let end = self.ordered.partition_point(|&(_, a, _)| a < to);
-            &self.ordered[start.min(end)..end]
+            let (ordered, max_end) = self.sorted.get_or_init(|| {
+                let mut ordered = self.ranges.to_vec();
+                ordered.sort_unstable_by_key(|&(_, a, b)| (a, b));
+                let mut max_end = Vec::with_capacity(ordered.len());
+                let mut end = 0;
+                for &(_, _, b) in &ordered {
+                    end = end.max(b);
+                    max_end.push(end);
+                }
+                (ordered, max_end)
+            });
+            let start = max_end.partition_point(|&end| end <= from);
+            let end = ordered.partition_point(|&(_, a, _)| a < to);
+            &ordered[start.min(end)..end]
         };
         candidates.iter().filter(move |&&(_, a, b)| a < to && from < b)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_copy_range_index_defers_sort_until_nonempty_query() {
+    let ranges: Vec<_> = (0..64).rev().map(|i| (i, i * 4, i * 4 + 4)).collect();
+    let index = CopyRangeIndex::new(&ranges);
+    assert!(index.sorted.get().is_none());
+    assert_eq!(index.overlaps(4, 4).count(), 0);
+    assert!(index.sorted.get().is_none());
+    assert_eq!(index.overlaps(8, 12).copied().collect::<Vec<_>>(), vec![(2, 8, 12)]);
+    assert!(index.sorted.get().is_some());
+    assert_eq!(index.overlaps(12, 16).count(), 1);
 }
 
 /// Which steps the card can do in queue order instead of settling the flights.
