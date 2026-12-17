@@ -102,6 +102,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NEXUS_PREWARM_INDIRECT",
     "LARP_NEXUS_PREWARM_SHARPEN",
     "LARP_NEXUS_GATE_RETRY",
+    "LARP_NEXUS_DRAWN_FREE_MB",
+    "LARP_NEXUS_UNSEEN_FREE_MB",
+    "LARP_NEXUS_RECHECK_PRELOAD",
     "LARP_SUSPEND_GRACE_SECONDS",
     "LARP_SAVE_GRACE_SECONDS",
     // How a submission is split for the queue (`host::sendprep`).
@@ -930,7 +933,8 @@ mod tests {
     #[test]
     fn nexus_runtime_controls_do_not_invalidate_manifest() {
         for key in ["LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_PREWARM_SHARPEN", "LARP_NEXUS_GATE_RETRY",
-            "LARP_SUSPEND_GRACE_SECONDS", "LARP_SAVE_GRACE_SECONDS"] {
+            "LARP_SUSPEND_GRACE_SECONDS", "LARP_SAVE_GRACE_SECONDS",
+            "LARP_NEXUS_DRAWN_FREE_MB", "LARP_NEXUS_UNSEEN_FREE_MB", "LARP_NEXUS_RECHECK_PRELOAD"] {
             assert!(!affects_blobs(OsStr::new(key)));
         }
         assert!(affects_blobs(OsStr::new("LARP_NEXUS_GATE_RETRY_UNKNOWN")));
