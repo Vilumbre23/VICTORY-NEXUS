@@ -1910,7 +1910,11 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
             Some(&mut bytes),
         );
     }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+    if bytes == u64::MAX || bytes == 0 {
+        return None;
+    }
+    let padded = crate::texture::padded_footprint_end(&footprint, rows)?;
+    Some((footprint, rows, row_bytes, bytes.max(padded)))
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -2018,9 +2022,16 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(start) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            return d;
+        };
+        let Some(end) = start.checked_add(n).filter(|&end| end <= isize::MAX as u64) else {
+            d.misplaced = true;
+            return d;
+        };
+        f.Offset = start;
+        total = end;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
@@ -2060,9 +2071,16 @@ fn detile(
     }
     total = 0;
     for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
+        let Some(start) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            return d;
+        };
+        let Some(end) = start.checked_add(p.6).filter(|&end| end <= isize::MAX as u64) else {
+            d.misplaced = true;
+            return d;
+        };
+        p.3.Offset = start;
+        total = end;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -2080,7 +2098,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(&r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }

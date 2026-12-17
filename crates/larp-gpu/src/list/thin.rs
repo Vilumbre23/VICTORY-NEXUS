@@ -128,7 +128,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            if v.pairs * 2 < adapt::PAIRS { adapt::RETRY } else { adapt::HOLD }.as_secs(),
         );
     }
 }
@@ -1866,23 +1866,27 @@ fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, Option<PendingRanks>) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     // Allocate and rank heavy batches before excluding every translator.
     // A recording that completes meanwhile cannot re-enter READY.
-    let mut ranked = (pending.len() >= 4).then(|| {
-        (pending_ranks(pending), smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::from_elem(None, pending.len()))
-    });
+    let ranks = (pending.len() >= 4).then(|| pending_ranks(pending));
+    let mut matched = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::new();
+    if ranks.is_some() {
+        matched.resize_with(pending.len(), || None);
+    }
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0);
+        return (None, 0, ranks);
     }
-    if ready.queue.len() >= 16 && let Some((ranks, matched)) = ranked.as_mut() {
+    if ready.queue.len() >= 16 && let Some(ranks) = ranks.as_ref() {
         ready.queue.retain(|rec| {
-            if !rec.done() && let Some(i) = ranks.remove(&Arc::as_ptr(rec)) {
+            if !rec.done() && let Some(&i) = ranks.get(&Arc::as_ptr(rec))
+                && matched[i].is_none()
+            {
                 matched[i] = Some(rec.clone());
                 false
             } else {
@@ -1907,13 +1911,15 @@ fn promote_pending(
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
-    (first, wake)
+    (first, wake, ranks)
 }
+
+type PendingRanks = std::collections::HashMap<*const Recording, usize>;
 
 // Rank once per submission, outside READY. Subsequent steals scan the
 // queue once rather than comparing every pending list against every queued
 // list while excluding the translator workers.
-fn pending_ranks(pending: &[Arc<Recording>]) -> std::collections::HashMap<*const Recording, usize> {
+fn pending_ranks(pending: &[Arc<Recording>]) -> PendingRanks {
     let mut ranks = std::collections::HashMap::with_capacity(pending.len());
     for (rank, rec) in pending.iter().enumerate() {
         ranks.entry(Arc::as_ptr(rec)).or_insert(rank);
@@ -1923,7 +1929,7 @@ fn pending_ranks(pending: &[Arc<Recording>]) -> std::collections::HashMap<*const
 
 fn claim_ranked(
     ready: &mut VecDeque<Arc<Recording>>,
-    ranks: &std::collections::HashMap<*const Recording, usize>,
+    ranks: &PendingRanks,
 ) -> Option<Arc<Recording>> {
     let mut best: Option<(usize, usize)> = None;
     for (index, rec) in ready.iter().enumerate() {
@@ -2017,12 +2023,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let (first, wake, ranks) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
         // slots retains every ranked recording, even after pending.retain
         // removes completed work. The raw pointer keys cannot be recycled
         // for unrelated recordings while this submission drains.
-        let ranks = (pending.len() >= 8).then(|| pending_ranks(&pending));
         if let Some(rec) = first {
             run_inline(rec);
         }
@@ -3439,7 +3444,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3490,7 +3495,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3519,7 +3524,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake, _) = promote_pending(&mut pending, &queue, true);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -3557,8 +3562,12 @@ mod scheduler_tests {
         }
         let queue = Mutex::new(ReadyQueue { queue: items, idle: 2 });
         let mut pending = urgent.clone();
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake, ranks) = promote_pending(&mut pending, &queue, true);
         assert!(Arc::ptr_eq(&first.unwrap(), &urgent[3]));
+        let ranks = ranks.expect("bulk promotion keeps its ranking");
+        for (rank, rec) in urgent.iter().rev().enumerate() {
+            assert_eq!(ranks.get(&Arc::as_ptr(rec)), Some(&rank));
+        }
         assert_eq!(wake, 2);
         let ready = held(&queue);
         let expected = urgent[..3].iter().rev().chain(background.iter());

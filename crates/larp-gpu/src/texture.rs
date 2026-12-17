@@ -355,11 +355,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // update of another alias. Track the write generation per destination.
     // Keep the existing state tracking before deciding whether to copy.
     let (written, version) = list.uses_versioned::<true>(source, &from_copy, COPY_SOURCE);
-    let first = list.alias_source_changed(placed as usize, source as usize, version);
+    let dest_version = list.alias_write_version(&to_copy);
+    // Use the actual retained host source, not just the title object's
+    // address: a re-created copy can have a different identity.
+    let source_id = Arc::as_ptr(&from_copy) as usize;
+    let placed_id = Arc::as_ptr(&to_copy) as usize;
+    let first = list.alias_copy_needed(placed as usize, placed_id, source_id, version, dest_version);
     if !first && !written {
         return true;
     }
-    list.uses(placed, &to_copy, COPY_DEST);
+    let (_, copied_version) = list.uses_versioned::<true>(placed, &to_copy, COPY_DEST);
+    list.alias_copy_recorded(placed_id, source_id, version, copied_version);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -617,17 +623,51 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Full padded byte span used by the CPU detiler, not just the bytes
+/// reported by GetCopyableFootprints (which may omit final row padding).
+pub(crate) fn padded_footprint_end(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<u64> {
+    let pitch = u64::from(f.Footprint.RowPitch);
+    let depth = u64::from(f.Footprint.Depth);
+    if pitch == 0 || rows == 0 || depth == 0 {
+        return None;
+    }
+    let end = f.Offset.checked_add(pitch.checked_mul(u64::from(rows))?.checked_mul(depth)?)?;
+    (end <= isize::MAX as u64).then_some(end)
+}
+
+#[test]
+fn nexus_padded_footprint_accounts_for_last_row_and_overflow() {
+    let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    f.Offset = 512;
+    f.Footprint.RowPitch = 256;
+    f.Footprint.Depth = 2;
+    assert_eq!(padded_footprint_end(&f, 3), Some(2048));
+    assert_eq!(padded_footprint_end(&f, 0), None);
+    f.Offset = u64::MAX - 64;
+    assert_eq!(padded_footprint_end(&f, 3), None);
+    f.Offset = 0;
+    f.Footprint.RowPitch = u32::MAX;
+    f.Footprint.Depth = u32::MAX;
+    assert_eq!(padded_footprint_end(&f, u32::MAX), None);
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, allocated: u64, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if data.is_null() || allocated > isize::MAX as u64 || parts.iter().any(|p| {
+        padded_footprint_end(&p.footprint, p.rows).is_none_or(|end| end > allocated)
+    }) {
+        once!(allocated, "texture: invalid padded upload footprint");
+        return false;
+    }
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        // SAFETY: all padded spans were checked against the allocation.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");

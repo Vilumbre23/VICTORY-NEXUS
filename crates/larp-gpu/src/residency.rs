@@ -96,8 +96,9 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         // Scan periodically rather than polling the whole in-flight set
         // for every texture in a burst.
         static ENQUEUES: AtomicU64 = AtomicU64::new(0);
-        if ENQUEUES.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
-            prune(&mut p, &mut retired);
+        if ENQUEUES.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) && !prune(&mut p, &mut retired) {
+            drop(p);
+            crate::host::fail(format_args!("device removed while reaping texture residency"));
         }
         p.free.pop()
     };
@@ -148,15 +149,20 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<Pending>) {
+fn prune(p: &mut Paging, retired: &mut Vec<Pending>) -> bool {
     let Paging { free, pending } = p;
+    let mut removed = false;
     for (_, done) in pending.extract_if(|_, e| {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         let completed = unsafe { e.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            removed = true;
+            return false;
+        }
         if completed < e.value {
             return false;
         }
-        if completed != u64::MAX && e.value < u64::MAX - 1 {
+        if e.value < u64::MAX - 1 {
             free.push(PagingFence { fence: e.fence.clone(), value: e.value });
         }
         true
@@ -164,6 +170,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<Pending>) {
         retired.push(done);
     }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    !removed
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -184,7 +191,10 @@ fn gate(queue: &ID3D12CommandQueue) {
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
-    prune(&mut p, &mut retired);
+    if !prune(&mut p, &mut retired) {
+        drop(p);
+        crate::host::fail(format_args!("device removed before texture residency gate"));
+    }
     let mut fallback = Vec::new();
     for e in p.pending.values_mut() {
         if e.waited.iter().any(|q| q.as_raw() as usize == key) {
@@ -227,34 +237,49 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         // Enqueue and gate still reclaim completed requests.
         p.pending
             .get(&key)
-            .filter(|e| unsafe { e.fence.GetCompletedValue() } < e.value)
             .map(|e| (e.fence.clone(), e.value))
     };
     if let Some((fence, value)) = wait {
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            crate::host::fail(format_args!("device removed before texture descriptor update"));
+        }
+        if completed >= value {
+            return;
+        }
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
         wait_for(&fence, value);
     }
 }
 
+// A null-event wait can block forever inside the driver. Poll only on
+// the uncommon CPU fallback path, never pretend a timed-out fence completed.
 fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. On failure, poll until
-    // completion or device removal (GetCompletedValue returns u64::MAX).
-    // A failed event registration must not spin a CPU core indefinitely.
-    unsafe {
-        if fence
-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            .is_err()
-        {
-            let mut polls = 0u32;
-            while fence.GetCompletedValue() < value {
-                if polls < 32 {
-                    polls += 1;
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
+    let began = std::time::Instant::now();
+    let mut polls = 0u32;
+    let mut warned = false;
+    loop {
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            crate::host::fail(format_args!("device removed during texture residency wait"));
+        }
+        if completed >= value {
+            return;
+        }
+        let elapsed = began.elapsed();
+        if elapsed >= std::time::Duration::from_secs(60) {
+            crate::host::fail(format_args!("texture residency fence {value} stalled for 60 seconds (completed {completed})"));
+        }
+        if !warned && elapsed >= std::time::Duration::from_secs(2) {
+            warned = true;
+            tracing::warn!(value, completed, "residency: CPU wait exceeds two seconds");
+        }
+        if polls < 32 {
+            polls += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }

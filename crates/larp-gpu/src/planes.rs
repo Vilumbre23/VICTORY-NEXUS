@@ -82,6 +82,8 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    vs: Vec<u8>,
+    ps: Vec<u8>,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
 
@@ -104,6 +106,10 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        use windows::core::s;
+        // Every format/blend variant uses exactly these two shaders.
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -173,6 +179,8 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                vs,
+                ps,
                 made: Mutex::default(),
             })
         }
@@ -197,9 +205,6 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -220,8 +225,8 @@ impl Pass {
         unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
+                VS: code(&self.vs),
+                PS: code(&self.ps),
                 BlendState: blending,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
