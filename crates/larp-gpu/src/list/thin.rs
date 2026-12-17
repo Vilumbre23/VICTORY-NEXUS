@@ -1862,6 +1862,33 @@ fn promote_pending(
     (first, wake)
 }
 
+// Rank once per submission, outside READY. Subsequent steals scan the
+// queue once rather than comparing every pending list against every queued
+// list while excluding the translator workers.
+fn pending_ranks(pending: &[Arc<Recording>]) -> std::collections::HashMap<*const Recording, usize> {
+    let mut ranks = std::collections::HashMap::with_capacity(pending.len());
+    for (rank, rec) in pending.iter().enumerate() {
+        ranks.entry(Arc::as_ptr(rec)).or_insert(rank);
+    }
+    ranks
+}
+
+fn claim_ranked(
+    ready: &mut VecDeque<Arc<Recording>>,
+    ranks: &std::collections::HashMap<*const Recording, usize>,
+) -> Option<Arc<Recording>> {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, rec) in ready.iter().enumerate() {
+        if !rec.done() && let Some(&rank) = ranks.get(&Arc::as_ptr(rec)) {
+            if best.is_none_or(|(_, current)| rank < current) {
+                best = Some((index, rank));
+                if rank == 0 { break; }
+            }
+        }
+    }
+    ready.remove(best?.0)
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1942,6 +1969,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // front of `READY` for workers, waking any idle workers immediately.
         let (first, wake) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
+        let ranks = (pending.len() >= 8).then(|| pending_ranks(&pending));
         if let Some(rec) = first {
             run_inline(rec);
         }
@@ -1956,14 +1984,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
+                    if let Some(ranks) = &ranks {
+                        claim_ranked(&mut ready.queue, ranks)
+                    } else {
+                        let mut found = None;
+                        for rec in &pending {
+                            if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                                found = ready.queue.remove(pos);
+                                break;
+                            }
                         }
+                        found
                     }
-                    found
                 };
                 if let Some(rec) = claimed {
                     run_inline(rec);
@@ -3441,6 +3473,22 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn nexus_ranked_steal_preserves_unrelated_fifo_and_priority() {
+        let urgent: Vec<_> = (0..8).map(|_| job(false)).collect();
+        let other: Vec<_> = (0..3).map(|_| job(false)).collect();
+        let ranks = pending_ranks(&urgent);
+        let mut ready = VecDeque::from([other[0].clone(), urgent[5].clone(), other[1].clone(),
+            urgent[2].clone(), urgent[7].clone(), other[2].clone()]);
+        for rank in [2, 5, 7] {
+            let claimed = claim_ranked(&mut ready, &ranks).unwrap();
+            assert!(Arc::ptr_eq(&claimed, &urgent[rank]));
+        }
+        assert!(claim_ranked(&mut ready, &ranks).is_none());
+        assert!(ready.iter().zip(&other).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(ready.len(), other.len());
     }
 
     #[test]
