@@ -4009,7 +4009,10 @@ fn buffer_srv_on(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32, u8)> {
     use buffer_null as w;
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return None;
+    };
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // A structured view, or the title's raw view, as a raw view from the
@@ -4201,7 +4204,10 @@ fn buffer_uav_inner(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return Ok(None);
+    };
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     let untyped = match () {
