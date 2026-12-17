@@ -214,9 +214,6 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
-    // Share an on-demand reload among concurrent PSO creations without
-    // retaining shader bytes after the last consumer releases them.
-    recent_dxil: Mutex<Option<std::sync::Weak<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -253,9 +250,9 @@ impl Shader {
         })
     }
 
-    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
+    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache within the warm-byte budget. `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        self.dxil_bytes_with_limit(quad, fallback, &reload_dxil, 256 << 20)
     }
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
@@ -266,22 +263,29 @@ impl Shader {
         }
         self.dxil_bytes(quad, fallback)
     }
+    #[cfg(test)]
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        self.dxil_bytes_with_limit(quad, fallback, reload, 0)
+    }
+    fn dxil_bytes_with_limit(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>, limit: u64) -> Option<Arc<[u8]>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
-        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let mut resident = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = resident.as_ref() {
             return Some(Arc::clone(bytes));
         }
         if t.replaced || self.container.is_empty() {
             return None;
         }
-        // A separate, per-translation lock serializes cold reloads only.
-        // The regular resident-byte path above never takes it.
-        let mut recent = t.recent_dxil.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bytes) = recent.as_ref().and_then(std::sync::Weak::upgrade) {
-            return Some(bytes);
-        }
+        // Serialize only this shader's cold reload. Reuse the ordinary
+        // sheddable slot within the global warm-byte budget, so no weak
+        // slice allocation remains after the next maintenance pass.
         let bytes = reload(&self.container, quad)?;
-        *recent = Some(Arc::downgrade(&bytes));
+        let len = bytes.len() as u64;
+        if len != 0 && KEPT[3].fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&end| end <= limit)).is_ok() {
+            KEPT[2].fetch_add(1, Relaxed);
+            *resident = Some(Arc::clone(&bytes));
+        }
         Some(bytes)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
@@ -686,7 +690,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
-        recent_dxil: Mutex::new(None),
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -855,7 +858,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), recent_dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1621,7 +1624,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), recent_dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1650,7 +1653,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), recent_dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
@@ -1692,25 +1695,25 @@ mod shed_tests {
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }
     #[test]
-    fn shed_shader_reuses_live_reload_without_pinning_bytes() {
+    fn cold_reload_can_be_reused_and_shed_again_within_budget() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let s = shader("pixel", b"reuse", Some(translated(vec![1, 2], false)), None);
-        assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
+        let probe = |_: &[u8], _: bool| Some(vec![1, 2]);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(2));
         let calls = std::cell::Cell::new(0);
         let reload = |_: &[u8], _: bool| {
             calls.set(calls.get() + 1);
             Some(Arc::from(&[1u8, 2][..]))
         };
-        let a = s.dxil_bytes_with(false, false, &reload).unwrap();
-        let b = s.dxil_bytes_with(false, false, &reload).unwrap();
+        let limit = kept()[3] + 2;
+        let a = s.dxil_bytes_with_limit(false, false, &reload, limit).unwrap();
+        let b = s.dxil_bytes_with_limit(false, false, &reload, limit).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(calls.get(), 1);
         drop(a);
         drop(b);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(2));
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
-        assert!(s.translated().unwrap().recent_dxil.lock().unwrap().as_ref().unwrap().upgrade().is_none());
-        assert!(s.dxil_bytes_with(false, false, &reload).is_some());
-        assert_eq!(calls.get(), 2);
     }
 
     #[test]
