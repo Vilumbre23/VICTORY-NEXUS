@@ -1534,8 +1534,7 @@ fn ensure_feature(
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
+    let old = slot.publish_creation(request, &feature);
     // Dropping the last share calls NGX and takes its lock.
     drop(slot);
     drop(old);
@@ -1655,6 +1654,14 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
 // Only the feature changes on success. A prior refusal belongs to the
 // real SR request and must survive either outcome of this speculative one.
 impl<T> FeatureSlot<T> {
+    // A failed resize/mode creation must not evict a working feature.
+    // It is still only returned when the normal compatibility check
+    // accepts it; no evaluation with the failed request's dimensions.
+    fn publish_creation(&mut self, request: FeatureRequest, feature: &Option<Arc<T>>) -> Option<Arc<T>> {
+        self.refused = feature.is_none().then_some(request);
+        feature.as_ref().and_then(|ready| self.feature.replace(Arc::clone(ready)))
+    }
+
     fn install_standby(&mut self, standby: &Option<Arc<T>>) {
         debug_assert!(self.feature.is_none());
         self.feature.clone_from(standby);
@@ -2672,6 +2679,24 @@ mod tests {
         }
         assert_eq!(super::sr_override(""), None);
         assert_eq!(super::sr_override("auto"), None);
+    }
+
+    #[test]
+    fn nexus_failed_dlss_resize_retains_previous_compatible_feature() {
+        use super::{FeatureSlot, FeatureRequest, Arc};
+        let mut slot = FeatureSlot::<u32>::default();
+        let first = FeatureRequest { render: [1280, 720], output: [1920, 1080], quality: 2, auto_exposure: true, packed: None };
+        let other = FeatureRequest { output: [2560, 1440], ..first };
+        let original = Arc::new(1);
+        assert!(slot.publish_creation(first, &Some(original.clone())).is_none());
+        assert!(slot.publish_creation(other, &None).is_none());
+        assert!(Arc::ptr_eq(slot.feature.as_ref().unwrap(), &original));
+        assert!(slot.refused == Some(other));
+        let next = Arc::new(2);
+        let old = slot.publish_creation(other, &Some(next.clone())).unwrap();
+        assert!(Arc::ptr_eq(&old, &original));
+        assert!(Arc::ptr_eq(slot.feature.as_ref().unwrap(), &next));
+        assert!(slot.refused.is_none());
     }
 
     #[test]
