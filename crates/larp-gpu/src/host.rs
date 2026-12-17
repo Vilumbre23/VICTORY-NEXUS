@@ -7490,22 +7490,30 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
     let mut last_finished = finished();
-    let mut last_progress = std::time::Instant::now();
+    let mut last_progress = waiting;
+    let mut next_probe = waiting + PROBE_INTERVAL;
     while !done(&line) {
-        // A lost notification or dead relay must not leave the submission
-        // thread asleep forever. Never declare the flight landed on timeout.
-        let (next, _) = LINE_LANDED.wait_timeout(line, std::time::Duration::from_secs(1))
+        // Check the device on a fixed cadence even if unrelated flights
+        // keep waking this waiter. A wake only warrants a predicate check.
+        let remaining = next_probe.saturating_duration_since(std::time::Instant::now());
+        let (next, _) = LINE_LANDED.wait_timeout(line, remaining)
             .unwrap_or_else(|e| e.into_inner());
         line = next;
         if done(&line) {
             break;
         }
+        let now = std::time::Instant::now();
         let progress = finished();
         if progress != last_finished {
             last_finished = progress;
-            last_progress = std::time::Instant::now();
+            last_progress = now;
         }
+        if now < next_probe {
+            continue;
+        }
+        next_probe = now + PROBE_INTERVAL;
         // Do not hold the relay's mutex across a call into the driver.
         drop(line);
         let removed = host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
