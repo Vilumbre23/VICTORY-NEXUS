@@ -1623,7 +1623,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+            (address >= start && address.checked_add(u64::from(size)).is_some_and(|last| last <= end) && (address - start).is_multiple_of(16))
                 .then(|| ((address - start) / 16) as u32)
         };
         // (The end is stored last: with it, the start is there.)
@@ -1664,16 +1664,22 @@ impl HostHeap {
             return None;
         };
         *tried = true;
-        let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let host = host()?;
+        let len = crate::byteviews::raw_prefix(&host.device, len.min(larp_shader::emit::CONSTANTS_REACH));
+        let Some(end) = from.checked_add(len) else { return None };
+        if !self.raw_at(self.dynamic_base, &buffer, 0, len) {
+            // Do not advertise a null heap view as a valid constant source.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
         range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        range[1].store(end, Release);
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -2193,24 +2199,24 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
         // SAFETY: a live resource.
         let resource = unsafe { buffer.GetDesc() };
         if resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
-            return;
+            return false;
         }
-        self.raw_at_width(index, buffer, offset, len, resource.Width);
+        self.raw_at_width(index, buffer, offset, len, resource.Width)
     }
 
     /// For callers already holding the actual width of a known host buffer.
-    pub(crate) fn raw_at_width(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, width: u64) {
-        let Some(host) = host() else { return };
+    pub(crate) fn raw_at_width(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, width: u64) -> bool {
+        let Some(host) = host() else { return false };
         let Some(elements) = raw_root_elements(offset, len, width) else {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
-            return;
+            return false;
         };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2228,12 +2234,13 @@ impl HostHeap {
         if !crate::byteviews::srv(&host.device, buffer, &desc, 4, width, self.write_cpu(index)) {
             null_buffer(buffer_null::RAW_REFUSED);
             self.null_raw_at(index);
-            return;
+            return false;
         }
         self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         self.keep_shown(index, buffer);
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads

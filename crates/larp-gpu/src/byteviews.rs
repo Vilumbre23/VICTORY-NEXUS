@@ -114,6 +114,12 @@ fn byte_range(first: u64, count: u32, element: u64, width: u64) -> Option<(u64, 
     (offset.checked_add(size)? <= width).then_some((offset, size))
 }
 
+/// The largest safe prefix of a buffer that a single raw SRV can expose.
+pub(crate) fn raw_prefix(device: &ID3D12Device, width: u64) -> u64 {
+    let limit = if by_offset(device).is_some() { u64::from(u32::MAX) * 4 } else { LEGACY_SAFE_END };
+    width.min(limit) & !3
+}
+
 fn legacy_range_ok(offset: u64, size: u64) -> bool {
     offset.checked_add(size).is_some_and(|end| end <= LEGACY_SAFE_END)
 }

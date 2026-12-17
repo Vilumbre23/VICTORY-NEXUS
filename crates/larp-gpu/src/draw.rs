@@ -8688,9 +8688,12 @@ impl State {
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, off, u64::from(size));
-                    inc_promoted_table_srv(3);
-                    return Some((slot, 0));
+                    if host.raw_at(slot, &buf, off, u64::from(size)) {
+                        inc_promoted_table_srv(3);
+                        return Some((slot, 0));
+                    }
+                    inc_promoted_table_srv(7);
+                    return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
                 }
                 self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::seq());
                 let key = (heap_key, address, size);
@@ -8702,10 +8705,11 @@ impl State {
                     let buf = buf.to_owned();
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, off, u64::from(size));
-                    self.const_raw_srv.insert(key, slot);
-                    inc_promoted_table_srv(3);
-                    return Some((slot, 0));
+                    if host.raw_at(slot, &buf, off, u64::from(size)) {
+                        self.const_raw_srv.insert(key, slot);
+                        inc_promoted_table_srv(3);
+                        return Some((slot, 0));
+                    }
                 }
                 inc_promoted_table_srv(7);
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
@@ -8736,10 +8740,11 @@ impl State {
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at_width(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias), copy.host_shape().0);
-                    self.fed_table_srv_cache.insert(fed_key, (slot, bias));
-                    inc_promoted_table_srv(1);
-                    return Some((slot, bias));
+                    if host.raw_at_width(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias), copy.host_shape().0) {
+                        self.fed_table_srv_cache.insert(fed_key, (slot, bias));
+                        inc_promoted_table_srv(1);
+                        return Some((slot, bias));
+                    }
                 }
             }
             inc_promoted_table_srv(7);
@@ -8881,8 +8886,9 @@ impl State {
                 let avail = u64::from(len).min(block_left);
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
-                    host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
-                    return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                    if host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias)) {
+                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                    }
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
@@ -8903,14 +8909,15 @@ impl State {
                     let bias = (offset & 15) as u32;
                     if offset >= u64::from(bias) {
                         let slot = self.single(heap_key, host)?;
-                        host.raw_at_width(
+                        if host.raw_at_width(
                             slot,
                             &shadow.buffer,
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
                             shadow.host_shape().0,
-                        );
-                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                        ) {
+                            return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                        }
                     }
                 }
             }
@@ -9942,7 +9949,9 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at_width(view, buffer, 0, width);
+                if !host.raw_at_width(view, buffer, 0, width) {
+                    return None;
+                }
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -10196,7 +10205,9 @@ impl State {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    if !host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256)) {
+                        return Entry::unavailable(read, host.title_null());
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
