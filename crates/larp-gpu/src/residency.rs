@@ -12,6 +12,23 @@ use windows::core::Interface;
 // already be visible to an earlier list, so its writer waits on the CPU.
 // Placed resources stay under their heap's existing residency policy.
 
+// Keep a bounded reusable pool. A loading burst can retire thousands of
+// requests; retaining one native fence per peak request for the lifetime
+// of the process is unnecessary. Live pending requests are never capped.
+const FREE_FENCE_CAP: usize = 256;
+
+fn reusable_fence(free: usize, value: u64) -> bool {
+    free < FREE_FENCE_CAP && value < u64::MAX - 1
+}
+
+#[test]
+fn nexus_residency_free_fences_are_bounded_and_never_wrap() {
+    assert!(reusable_fence(FREE_FENCE_CAP - 1, 1));
+    assert!(!reusable_fence(FREE_FENCE_CAP, 1));
+    assert!(!reusable_fence(0, u64::MAX - 1));
+    assert!(!reusable_fence(0, u64::MAX));
+}
+
 struct PagingFence {
     fence: ID3D12Fence,
     value: u64,
@@ -123,7 +140,14 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
     let mut p = paging();
     if let Err(e) = asked {
-        p.free.push(f);
+        if reusable_fence(p.free.len(), f.value) {
+            p.free.push(f);
+            drop(p);
+        } else {
+            // Native fence destruction can enter the driver.
+            drop(p);
+            drop(f);
+        }
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -141,8 +165,9 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         waited: Vec::new(),
     });
     debug_assert!(previous.is_none(), "new texture enqueued twice");
-    drop(previous);
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    drop(p);
+    drop(previous);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -162,7 +187,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<Pending>) -> bool {
         if completed < e.value {
             return false;
         }
-        if e.value < u64::MAX - 1 {
+        if reusable_fence(free.len(), e.value) {
             free.push(PagingFence { fence: e.fence.clone(), value: e.value });
         }
         true
