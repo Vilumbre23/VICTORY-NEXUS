@@ -161,9 +161,19 @@ impl<B> Staging<B> {
     /// Submission `number` takes one piece of `arena`. Only the highest
     /// submission's completion, with no waiting pieces, permits a rewind.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// A merged copy still accounts for each original staging cut, but
+    /// its common arena and submission fence need only one update.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        if pieces == 0 {
+            return;
+        }
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            debug_assert!(usage.waiting >= pieces, "more cuts submitted than allocated");
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
@@ -449,6 +459,26 @@ mod tests {
             assert_eq!(attempts, expected);
             assert_eq!(made, succeeds_on.map(|i| expected[i - 1].1));
         }
+    }
+
+    #[test]
+    fn merged_staging_cuts_keep_the_highest_fence_and_unsubmitted_tail() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 64, 7, 5)],
+            current: Some(0),
+            name: "test",
+            made: |_, _| {},
+        };
+        staging.taken_many(Some(0), 10, 4);
+        staging.taken_many(Some(0), 99, 0);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert_eq!((usage.waiting, usage.sent_in), (3, 10));
+        assert!(!usage.reusable(10));
+        staging.taken_many(Some(0), 8, 3);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert_eq!((usage.waiting, usage.sent_in), (0, 10));
+        assert!(!usage.reusable(9));
+        assert!(usage.reusable(10));
     }
 
     #[test]

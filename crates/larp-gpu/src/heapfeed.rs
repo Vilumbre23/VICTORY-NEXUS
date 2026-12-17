@@ -1937,7 +1937,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut **guard;
             if !queued.is_empty() {
-                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
+                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, pieces| staging.taken_many(arena, number, pieces));
                 feed_queued.extend(queued.drain(..));
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
@@ -3597,17 +3597,16 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Accounts for every original cut with one update per merged queue entry.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
+        if pieces != 0 {
+            on_taken(arena, pieces);
         }
     }
 }
@@ -3646,7 +3645,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.taken_many(arena, number, pieces));
     let (generation, small_min, small_max, needs_sort) = take_all(number, &mut queued, &mut sc);
     // Every touched stripe receives the same submission number; this
     // bookkeeping is independent of copy order and remains under the lock.
@@ -4757,13 +4756,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, pieces| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(waiting[i] >= pieces, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= pieces;
+                    taken_per_arena[i] += pieces;
                 }
-                None => taken_none += 1,
+                None => taken_none += pieces,
             },
         );
         assert_eq!(waiting, [0, 0]);
