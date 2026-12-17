@@ -1140,6 +1140,26 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    // One optional, non-forced retry for CPU gate words. No queue,
+    // submission or watcher mutex is held while giving the producer a
+    // scheduling opportunity. Retain the existing liveness fallback.
+    static RETRY_GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RETRY_GATE.get_or_init(|| std::env::var_os("LARP_NEXUS_GATE_RETRY").is_some_and(|v| v == "1"))
+        && WAITING_LEN.load(Ordering::Acquire) != 0
+    {
+        let at_value = *lock(&STANDS_AT_VALUE.0);
+        if at_value {
+            std::thread::yield_now();
+            release_held(false, Releaser::Present);
+            if WAITING_LEN.load(Ordering::Acquire) == 0 {
+                static RECOVERED: AtomicU64 = AtomicU64::new(0);
+                let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    tracing::info!(count, "NEXUS present: queues drained after non-forced gate retry");
+                }
+            }
+        }
+    }
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let total_draws = crate::draw::drawn();
