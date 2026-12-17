@@ -10821,6 +10821,7 @@ impl State {
                 "not bounded (no clamp, or arguments not 4-byte aligned)" => 3,
                 "no host signature" => 4,
                 "prepare failed" => 5,
+                "resolved host argument or count range outside buffer" => 7,
                 _ => 6,
             };
             let bit = 1u64 << (group * 8 + reason);
@@ -10902,6 +10903,15 @@ impl State {
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
+            return false;
+        }
+        // The resolved alias may have a different width from the title
+        // resource. Check the actual host argument and count buffers
+        // before refresh or clamp records any work on this list.
+        if !indirect_span_fits(offset, len, args.host_shape().0)
+            || counter.as_ref().is_some_and(|(s, at)| !indirect_span_fits(s.offset(*at), 4, s.host_shape().0))
+        {
+            setup_failed("resolved host argument or count range outside buffer");
             return false;
         }
         // A dispatch by a program that takes the number of its first group,
@@ -11122,6 +11132,19 @@ impl State {
         }
         true
     }
+}
+
+fn indirect_span_fits(offset: u64, bytes: u64, width: u64) -> bool {
+    offset.checked_add(bytes).is_some_and(|end| end <= width)
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_direct_indirect_validates_resolved_host_span() {
+    assert!(indirect_span_fits(116, 12, 128));
+    assert!(!indirect_span_fits(120, 12, 128));
+    assert!(!indirect_span_fits(u64::MAX - 3, 4, u64::MAX));
+    assert!(indirect_span_fits(124, 4, 128));
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
