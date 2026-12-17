@@ -83,7 +83,8 @@ function Fingerprint {
         adapter = @(Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { "$($_.PNPDeviceID)|$($_.DriverVersion)" })
         game = (Get-FileHash -LiteralPath $GameExe -Algorithm SHA256).Hash
         replacement = @(Get-ChildItem -LiteralPath "$runtime\shader-replace" -File -Recurse | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)" })
-        title_settings = @(Get-ChildItem -LiteralPath "$root\data\7952987A\storage" -File -Recurse -Filter 'settings.ini' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)" })
+        # Title::settings_file replaces the storage directory name, not a child of it.
+        title_settings = $(if (Test-Path -LiteralPath "$root\data\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$root\data\7952987A\settings.ini").Hash } else { 'absent' })
     } | ConvertTo-Json -Depth 4 -Compress
 }
 if ($Action -eq 'Prepare') {
@@ -136,7 +137,10 @@ if ($Action -eq 'Prepare') {
     $env:LARP_LOG_FILE = "$root\logs\recorded-R3-$stamp.log"
     Write-Host "Preparing actual recorded pipelines; game remains closed."
     Invoke-Native $exe @('prepare-recorded-pipelines',$game)
-    Fingerprint | Set-Content -LiteralPath $ready -Encoding UTF8
+    # Publish the verified marker only after the full file has been written.
+    $readyTemp = "$ready.$stamp.tmp"
+    Fingerprint | Set-Content -LiteralPath $readyTemp -Encoding UTF8
+    Move-Item -LiteralPath $readyTemp -Destination $ready
     Write-Host "Recorded pipeline preparation passed. Log: $env:LARP_LOG_FILE" -ForegroundColor Green
     Write-Host 'Game not launched. Use -Action Play for the next test.'
 } else {
@@ -144,7 +148,7 @@ if ($Action -eq 'Prepare') {
         throw 'No successful recorded preparation for this revision. Run -Action Prepare first.'
     }
     if ((Get-Content -LiteralPath $ready -Raw).Trim() -ne (Fingerprint)) {
-        throw 'Pipeline history or executable changed. Run -Action Prepare again.'
+        throw 'Pipeline history, graphics settings, executable or driver changed. Run -Action Prepare again; existing blobs are preserved.'
     }
     if ($WithVice) {
         $mods = "$root\mods\vice"
