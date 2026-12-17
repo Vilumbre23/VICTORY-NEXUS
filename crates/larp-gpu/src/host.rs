@@ -4432,7 +4432,10 @@ impl HeapScatter {
             return;
         }
         // SAFETY: the signal is already on graphics before this wait.
-        if unsafe { self.fence.GetCompletedValue() } < value
+        let Some(completed) = valid_fence_value(unsafe { self.fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering heap scatter"));
+        };
+        if completed < value
             && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
         {
             fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
@@ -4451,7 +4454,7 @@ impl HeapScatter {
             bufs.retain(|b| b.until > finished || b.cap_bytes >= need_bytes);
         }
         drop(bufs);
-        let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
+        let cap = need_bytes.max(256 * 1024).checked_next_multiple_of(256 * 1024)?;
         let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
@@ -5404,6 +5407,17 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
 // A removed D3D12 device reports MAX, not a successful GPU completion.
+fn valid_fence_value(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+#[test]
+fn nexus_fence_removal_is_not_successful_completion() {
+    assert_eq!(valid_fence_value(0), Some(0));
+    assert_eq!(valid_fence_value(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(valid_fence_value(u64::MAX), None);
+}
+
 fn landable(mut line: impl ExactSizeIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> Option<usize> {
     if completed.contains(&u64::MAX) {
         return None;
@@ -8997,7 +9011,11 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering texture and buffer copies"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -10946,7 +10964,12 @@ impl Host {
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] { return false; }
+        let Some(completed) = valid_fence_value(unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering graphics and compute"));
+        };
+        if completed >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -11071,7 +11094,9 @@ impl Host {
             return false;
         }
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = valid_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while checking in-flight GPU work"));
+        };
         latest > floor.max(done)
     }
 
@@ -11084,7 +11109,9 @@ impl Host {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = valid_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while inspecting GPU flights"));
+        };
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -11203,7 +11230,10 @@ impl Host {
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { self.tiles_fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering sparse tile mappings"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -11330,7 +11360,10 @@ impl Host {
         };
         let Some((fence, value)) = mark else { return };
         // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        let Some(completed) = valid_fence_value(unsafe { fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering relay readback"));
+        };
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
