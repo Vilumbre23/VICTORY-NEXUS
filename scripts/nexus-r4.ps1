@@ -15,6 +15,7 @@ param(
     [switch]$GateRetry,
     [switch]$ReflexOff,
     [switch]$PrewarmDlss,
+    [switch]$FullTests,
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
 )
 $ErrorActionPreference = 'Stop'
@@ -107,6 +108,25 @@ function Invoke-Native([string]$Program, [string[]]$Arguments) {
         throw "$Program failed: $global:LASTEXITCODE"
     }
 }
+function BlobInventory {
+    # Metadata fingerprint only: offline preparation validates actual blob
+    # payloads. Detect deleted, replaced or truncated files before Play
+    # without reading all cached PSOs into RAM again.
+    $dir = "$root\cache\pipelines\blobs"
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "Native pipeline blob directory missing: $dir" }
+    $entries = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($p in [IO.Directory]::EnumerateFiles($dir, '*', [IO.SearchOption]::AllDirectories)) {
+        $item = New-Object IO.FileInfo($p)
+        $entries.Add(('{0}|{1}|{2}' -f $p.Substring($dir.Length + 1), $item.Length, $item.LastWriteTimeUtc.Ticks))
+    }
+    if ($entries.Count -eq 0) { throw 'Native pipeline blob cache is empty.' }
+    $entries.Sort([StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $encoded = [Text.Encoding]::UTF8.GetBytes([string]::Join("`n", $entries))
+        return [ordered]@{ count = $entries.Count; sha256 = [BitConverter]::ToString($sha.ComputeHash($encoded)).Replace('-','') }
+    } finally { $sha.Dispose() }
+}
 function Fingerprint {
     $history = [ordered]@{}
     foreach ($n in @('created-pipelines.bin','created-shaders.bin','drawn-pipelines.txt','quad-pipelines.txt')) {
@@ -117,6 +137,8 @@ function Fingerprint {
         revision = $revision
         exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         history = $history
+        blobs = (BlobInventory)
+        runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
         profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
         mods = @(if ($WithVice) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
@@ -129,6 +151,14 @@ function Fingerprint {
     } | ConvertTo-Json -Depth 4 -Compress
 }
 if ($Action -eq 'Prepare') {
+    if ($FullTests) {
+        Push-Location $repo
+        try {
+            Write-Host '=== FULL GPU AND HLE REGRESSION SUITES ===' -ForegroundColor Cyan
+            Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc')
+            Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc')
+        } finally { Pop-Location }
+    }
     if (!(Test-Path -LiteralPath $exe)) {
         if (Test-Path -LiteralPath $runtime) { throw "Incomplete runtime already exists: $runtime" }
         Push-Location $repo
@@ -167,8 +197,10 @@ if ($Action -eq 'Prepare') {
         } finally { Pop-Location }
     }
     if (Test-Path -LiteralPath $ready) {
-        if ((Get-Content -LiteralPath $ready -Raw).Trim() -eq (Fingerprint)) {
-            Write-Host 'Recorded preparation already verified for this build, history and driver. No repeat needed.' -ForegroundColor Green
+        $current = $null
+        try { $current = Fingerprint } catch { Write-Warning "Preparation fingerprint unavailable; rechecking cache: $_" }
+        if ($null -ne $current -and (Get-Content -LiteralPath $ready -Raw).Trim() -eq $current) {
+            Write-Host 'Recorded preparation already verified for this build, history, runtime, cache inventory and driver. No repeat needed.' -ForegroundColor Green
             return
         }
         Remove-Item -LiteralPath $ready
@@ -192,7 +224,7 @@ if ($Action -eq 'Prepare') {
         throw 'No successful recorded preparation for this revision. Run -Action Prepare first.'
     }
     if ((Get-Content -LiteralPath $ready -Raw).Trim() -ne (Fingerprint)) {
-        throw 'Pipeline history, graphics settings, executable or driver changed. Run -Action Prepare again; existing blobs are preserved.'
+        throw 'Pipeline history, blob inventory, graphics settings, runtime or driver changed. Run -Action Prepare again; existing blobs are preserved.'
     }
     # Available physical memory at launch is a controlled test condition.
     # Do not kill other programs, change pagefile settings or trim caches.
