@@ -9,13 +9,15 @@ $url = "https://github.com/ReVIvedMP/ReVIved-MP/releases/download/$tag/$assetNam
 # calculated hash as the expected value for an unverified download.
 # Play may reuse the recorded official digest without a network request.
 $proof = "$zip.publisher.json"
+# Windows PowerShell 5.1 can otherwise negotiate legacy TLS on older setups.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 if ($Action -eq 'Prepare') {
     $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/ReVIvedMP/ReVIved-MP/releases/tags/$tag" -Headers @{Accept='application/vnd.github+json';'User-Agent'='VICTORY-NEXUS'}
     $asset = @($release.assets | Where-Object { $_.name -ceq $assetName -and $_.browser_download_url -ceq $url })
     if ($release.tag_name -cne $tag -or $release.draft -or $asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
         throw 'Official hotfix SHA256 unavailable. Refusing to install an unverified update; old kit is preserved.'
     }
-    $expected = $Matches[1].ToUpperInvariant()
+    $expected = ([string]$asset[0].digest).Substring(7).ToUpperInvariant()
 } else {
     if (!(Test-Path -LiteralPath $proof)) { throw 'Prepare the verified hotfix first.' }
     $record = Get-Content -LiteralPath $proof -Raw | ConvertFrom-Json
@@ -24,7 +26,7 @@ if ($Action -eq 'Prepare') {
 }
 if ($Action -eq 'Prepare' -and !(Test-Path -LiteralPath $zip)) {
     New-Item -ItemType Directory -Path "$root\online" -Force | Out-Null
-    $download = "$zip.download"
+    $download = "$zip.download-" + [Guid]::NewGuid().ToString('N')
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $download
     if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) { throw 'ReVIved ZIP SHA256 mismatch.' }
     Move-Item -LiteralPath $download -Destination $zip
@@ -44,8 +46,16 @@ if (!(Test-Path -LiteralPath $kit)) {
     Move-Item -LiteralPath $launchers[0].Directory.FullName -Destination $kit
 }
 $mods = "$kit\mods"
-$dlls = @(Get-ChildItem -LiteralPath $mods -File -Filter '*.dll')
-if ($dlls.Count -ne 1 -or $dlls[0].Name -notlike 'revived-0.1.173-lan.dll' -or @(Get-ChildItem -LiteralPath $mods -File -Filter '*.asi').Count -ne 0) { throw 'Expected one official ReVIved DLL and no ASI.' }
+foreach ($directory in @("$root\online", $kit, $mods)) {
+    if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Unexpected link in online package: $directory"
+    }
+}
+if (Get-ChildItem -LiteralPath $mods -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+    throw 'Unexpected link in online mods.'
+}
+$dlls = @(Get-ChildItem -LiteralPath $mods -File -Force -Filter '*.dll')
+if ($dlls.Count -ne 1 -or $dlls[0].Name -ne 'revived-0.1.173-lan.dll' -or @(Get-ChildItem -LiteralPath $mods -File -Force -Filter '*.asi').Count -ne 0) { throw 'Expected one official ReVIved DLL and no ASI.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
@@ -59,6 +69,7 @@ if ((Get-FileHash -LiteralPath $dlls[0].FullName -Algorithm SHA256).Hash -ne $dl
 
 $dataRoot = "$root\data-online"
 function SeedManifest([string]$base) {
+    if ((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link at save root.' }
     $items = @(Get-ChildItem -LiteralPath $base -Recurse -Force)
     if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw 'Unexpected link in save data.' }
     $items | Where-Object { !$_.PSIsContainer } | ForEach-Object {
