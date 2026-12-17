@@ -19,6 +19,7 @@ param(
     [switch]$TraceHitches,
     [switch]$GateRetry,
     [switch]$ReflexOff,
+    [switch]$UltraQuality,
     [switch]$PrewarmDlss,
     [switch]$FullTests,
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
@@ -55,6 +56,8 @@ if ($Online) {
 $profileName = if ($Online) { 'revived-173' } elseif ($WithVice) { 'vice' } else { 'clean' }
 if ($OnlineKeyboard) { $profileName += '-keyboard' }
 if ($ReflexOff) { $profileName += '-reflex-off' }
+$scaleLabel = if ($UltraQuality) { 'dlss-077' } else { 'dlss-2of3' }
+if ($UltraQuality) { $profileName += '-ultra-quality' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
 $game = Split-Path $GameExe -Parent
 foreach ($p in @($GameExe, "$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
@@ -88,7 +91,7 @@ $env:LARP_NEXUS_TRIM_UNUSED = '1'
 $env:LARP_REFLEX = if ($ReflexOff) { 'off' } else { 'on' }
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_UPSCALER = 'dlss'
-$env:LARP_UPSCALER_SCALE = '0.6666666666666666'
+$env:LARP_UPSCALER_SCALE = if ($UltraQuality) { '0.77' } else { '0.6666666666666666' }
 $env:LARP_FRAME_GENERATION = '0'
 $env:LARP_SUSPEND_GRACE_SECONDS = '8'
 $env:LARP_SAVE_GRACE_SECONDS = '8'
@@ -160,7 +163,7 @@ function Fingerprint {
         # The generated larp-image is a title mapping, not a runtime
         # dependency. Its inputs are the game, core and profile below.
         runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Where-Object Name -notlike 'larp-image-*' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
-        profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
+        profile = "series-s/1080p/$scaleLabel/fg-off/full/no-depth-auto/reserve-4096-6144/$profileName"
         mods = @(if ($WithVice -or $Online) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
         })
@@ -323,7 +326,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R4 profile: $profileName | Reflex=$env:LARP_REFLEX | FG=OFF | TraceHitches=$TraceHitches"
+    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     $playError = $null
     try {
