@@ -1650,6 +1650,26 @@ pub(crate) fn making_now() -> u64 {
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
+// A synchronous driver compile can outlast its reservation. Charge its
+// actual elapsed time, not merely the reserved duration. Otherwise the
+// next persistent draw receives time that the previous draw already spent.
+fn settle_wait_reservation(available: Duration, reserved: Duration, elapsed: Duration) -> Duration {
+    if elapsed > reserved {
+        available.saturating_sub(elapsed - reserved)
+    } else {
+        available.saturating_add(reserved - elapsed)
+    }
+}
+
+#[test]
+fn nexus_lasting_wait_charges_driver_overruns_and_refunds_unused_time() {
+    let ms = Duration::from_millis;
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(140)), ms(160));
+    assert_eq!(settle_wait_reservation(ms(20), ms(100), ms(140)), Duration::ZERO);
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(40)), ms(260));
+    assert_eq!(settle_wait_reservation(ms(200), ms(100), ms(100)), ms(200));
+}
+
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
 /// all of a frame's such waits together, and what is banked
@@ -1700,19 +1720,23 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let elapsed = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
-    let waited = elapsed.min(left);
+    let waited = elapsed;
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
-            spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
+            spent.frame_spent = if waited > left {
+                spent.frame_spent.saturating_add(waited - left)
+            } else {
+                spent.frame_spent.saturating_sub(left - waited)
+            };
         }
         if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = (*banked + (left - waited)).min(LASTING_BANK);
+            *banked = settle_wait_reservation(*banked, left, waited).min(LASTING_BANK);
         }
     }
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    let kept = p.made.get().is_some();
+    let kept = matches!(p.made.get(), Some(Some(_)));
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -2824,12 +2848,15 @@ fn wait(p: &Pending, frame: u64) {
     }
     let elapsed = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
-    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
+            spent.1 = if elapsed > left {
+                spent.1.saturating_add(elapsed - left)
+            } else {
+                spent.1.saturating_sub(left - elapsed)
+            };
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -2838,7 +2865,7 @@ fn wait(p: &Pending, frame: u64) {
         started.elapsed().as_micros() as u64,
     );
     #[cfg(feature = "diagnostics")]
-    p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    p.evidence.budget_wait_us.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Where a pipeline stands with the makers.
