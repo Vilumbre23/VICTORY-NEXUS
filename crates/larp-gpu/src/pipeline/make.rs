@@ -1919,6 +1919,41 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     }
 }
 
+// Exact PSO state keys measured in the R4 story session, not whole
+// shader families. Prior draw history still wins. Keep at most these six
+// candidates under the existing predicted-tier RAM and VRAM checks.
+fn nexus_measured_stall_key(key: &str) -> bool {
+    matches!(key,
+        "36f17b71eee589754ca9b8cf31206f82" |
+        "3183f30c2ad6b36ca9771f35b0db34db" |
+        "91a727857c813b9a7e3413b9ffefb4f0" |
+        "a097b250f8145a7e9a864442f2ce5f1b" |
+        "48171db192197c54131c742b1d64a116" |
+        "860c083c452e76d06f0063ae9d750323")
+}
+
+fn nexus_mark_measured_stall(p: &Pending) {
+    if OFFLINE_REPLAY.load(Ordering::Relaxed)
+        || preload_no_depth_mode() != PreloadNoDepthMode::Auto
+        || p.computes() || p.base.is_some() || !nexus_measured_stall_key(p.key())
+    {
+        return;
+    }
+    let tier = p.preload_tier();
+    if matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+        let _ = p.preload_tier.compare_exchange(tier, TIER_PREDICTED,
+            Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_measured_stalls_match_full_state_key_only() {
+    assert!(nexus_measured_stall_key("48171db192197c54131c742b1d64a116"));
+    assert!(!nexus_measured_stall_key("48171db192197c54131c742b1d64a117"));
+    assert!(!nexus_measured_stall_key("48171db192197c54"));
+}
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
@@ -1952,6 +1987,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
+    nexus_mark_measured_stall(&p);
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
@@ -2141,6 +2177,7 @@ fn spawn_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> std::io::R
                     related_preloads += 1;
                 }
             }
+            nexus_mark_measured_stall(&p);
             if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
                 return;
             }
