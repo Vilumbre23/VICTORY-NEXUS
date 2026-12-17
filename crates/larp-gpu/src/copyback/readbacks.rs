@@ -421,6 +421,9 @@ pub(crate) struct Writes {
 
 impl Writes {
     pub(crate) fn insert(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
         let first = self.ranges.partition_point(|&(_, end)| end < from);
         let after = self.ranges.partition_point(|&(start, _)| start <= to);
         if first == after {
@@ -469,6 +472,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         return Vec::new();
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    // Keep generation identity and first-seen order, while avoiding a full
+    // scan of the accumulated objects for each recorded write.
+    let mut positions = std::collections::HashMap::<usize, usize>::new();
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
@@ -480,9 +486,15 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+            let key = Arc::as_ptr(&rb) as usize;
+            match positions.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    writes[*e.get()].2.extend(ranges);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(writes.len());
+                    writes.push((rb, shadow, ranges));
+                }
             }
         }
     }
@@ -510,10 +522,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     #[cfg(feature = "diagnostics")]
     if VERIFY_WAITING.swap(false, Relaxed) {
         let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
+        let mut copied: crate::host::FastSet<usize> = out.iter()
+            .map(|c| Arc::as_ptr(&c.rb) as usize).collect();
         for rb in all {
             let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
             let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
-            let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
+            let Some(shadow) = copy.filter(|_| !copied.contains(&(Arc::as_ptr(&rb) as usize))) else {
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
@@ -522,6 +536,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
+            copied.insert(Arc::as_ptr(&rb) as usize);
             out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }

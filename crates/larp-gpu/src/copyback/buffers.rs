@@ -457,6 +457,9 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+    // The Arc identity, not the title address: addresses may be reused.
+    // Work holds the Arcs live until the copies are recorded.
+    let mut seen = crate::host::FastSet::default();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
@@ -465,7 +468,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         for run in runs {
             for (resource, copy) in run.wrote() {
                 if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    && seen.insert(Arc::as_ptr(k) as usize)
                 {
                     work.push((k.clone(), copy));
                 }
@@ -475,7 +478,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| seen.insert(Arc::as_ptr(f) as usize));
         add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
     }
@@ -520,8 +523,16 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
+    if work.is_empty() {
+        return;
+    }
+    let live: crate::host::FastSet<usize> = kepts.by_resource.values()
+        .map(|k| Arc::as_ptr(k) as usize).collect();
+    let mut owed: crate::host::FastSet<usize> = kepts.first.iter()
+        .map(|(k, _)| Arc::as_ptr(k) as usize).collect();
     for (k, copy) in work {
-        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
+        let key = Arc::as_ptr(k) as usize;
+        if live.contains(&key) && owed.insert(key) {
             kepts.first.push((k.clone(), copy.clone()));
         }
     }

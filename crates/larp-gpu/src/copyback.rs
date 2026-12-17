@@ -241,19 +241,16 @@ pub(crate) fn behind<'a>(
         return;
     };
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
-    // Behind the runs' lists each is in the layouts they leave it in
-    // (`crate::host` applied them as it took the lists): taken to where a
-    // copy reads it, where those do not hold that, and back.
+    // Behind the runs' lists each texture is in the layouts they leave
+    // it in. Bracket each source once, keeping first-seen order without
+    // a quadratic scan of the texture batch.
+    let mut sources = crate::host::FastSet::default();
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in &sources {
+    for (_, copy) in &kept {
+        if !sources.insert(Arc::as_ptr(copy) as usize) {
+            continue;
+        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
