@@ -128,9 +128,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (id.x < eff_count) {
             uint stride_words = stride / 4u;
             uint src_at = (args_offset / 4u) + id.x * stride_words;
-            uint vcount = (src_args[src_at] / 3u) * 6u;
+            uint rect_count = src_args[src_at] / 3u;
+            uint rect_start = src_args[src_at + 2u] / 3u;
+            // Neither multiplication nor the final vertex range may wrap.
+            // A malformed record is empty, rather than fetching unrelated
+            // vertices or launching billions of unintended invocations.
+            uint max_rects = 0xffffffffu / 6u;
+            bool valid = rect_start <= max_rects && rect_count <= max_rects - min(rect_start, max_rects);
+            uint vcount = valid ? rect_count * 6u : 0u;
             uint icount = src_args[src_at + 1u];
-            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            uint svert = valid ? rect_start * 6u : 0u;
             if ((has_count & 32u) != 0) {
                 uint dst_at = id.x * 4u;
                 dst_args[dst_at] = vcount;
@@ -1476,6 +1483,22 @@ mod tests {
         assert_eq!(expand_rect_vertices(9), 18);
         assert_eq!(expand_rect_vertices(300), 600);
         assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn rect_expansion_shader_checks_both_count_and_start() {
+        // The HLSL uses a rectangle-unit bound before multiplying.
+        let max = u32::MAX / 6;
+        let valid = |count: u32, start: u32| {
+            let (count, start) = (count / 3, start / 3);
+            start <= max && count <= max - start.min(max)
+        };
+        assert!(valid(300, 60));
+        assert!(valid(max * 3, 0));
+        assert!(!valid(max * 3 + 3, 0));
+        assert!(!valid(3, max * 3));
+        assert!(!valid(0, u32::MAX));
+        assert!(SOURCE.contains("rect_count <= max_rects - min(rect_start, max_rects)"));
     }
 
     #[test]
