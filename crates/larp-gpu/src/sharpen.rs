@@ -577,6 +577,13 @@ impl Pass {
 
     /// Our scratch UAV texture matching `desc`'s size and format.
     fn copy(&self, index: u32, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
+        // Check the actual output even on a scratch cache hit: a texture
+        // array or multisampled output can share width, height and format.
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0
+        {
+            return None;
+        }
         let mut copy = self.copies[index as usize].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
@@ -585,8 +592,10 @@ impl Pass {
                 return Some(c.clone());
             }
         }
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
-            give_up(format!("the output is no plain 2D texture ({desc:?})"));
+        // A lease owns this slot exclusively. Retire its incompatible
+        // texture before allocating a replacement, not after the peak.
+        *copy = None;
+        if crate::cardmem::fresh_figures().is_some_and(|m| m.budget.saturating_sub(m.used) < (512u64 << 20)) {
             return None;
         }
         if !usable(device, desc.Format) {
@@ -617,7 +626,15 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a scratch target ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                // Allocation pressure can be temporary. Keep existing
+                // pipelines usable and retry a later frame, without
+                // logging continuously or redirecting this frame.
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let count = FAILED.fetch_add(1, Relaxed) + 1;
+                if count.is_power_of_two() {
+                    tracing::warn!(count, width = desc.Width, height = desc.Height, format = desc.Format.0,
+                        ?result, "sharpening: scratch allocation failed; using direct DLSS output");
+                }
                 return None;
             }
         };
