@@ -163,6 +163,21 @@ fn alias_parts(a: [u32; 3], b: [u32; 3]) -> Option<u32> {
     (count <= ALIAS_PARTS).then_some(count)
 }
 
+// Equal pitches can hide different block/plane row layouts. Staging
+// between such formats would leave parts of the destination undefined.
+fn alias_row_layout_matches(a: &[u32], b: &[u32], sizes_a: &[u64], sizes_b: &[u64]) -> bool {
+    a.len() == sizes_a.len() && a == b && sizes_a == sizes_b
+        && a.iter().all(|&n| n != 0) && sizes_a.iter().all(|&n| n != 0)
+}
+
+#[test]
+fn nexus_alias_staging_rejects_incompatible_plane_rows() {
+    assert!(alias_row_layout_matches(&[4, 2], &[4, 2], &[64, 32], &[64, 32]));
+    assert!(!alias_row_layout_matches(&[4, 2], &[4, 1], &[64, 32], &[64, 32]));
+    assert!(!alias_row_layout_matches(&[4], &[4], &[64], &[32]));
+    assert!(!alias_row_layout_matches(&[0], &[0], &[64], &[64]));
+}
+
 // SAFETY: a device-local buffer only lists record copies with.
 unsafe impl Send for Through {}
 // SAFETY: as above.
@@ -260,7 +275,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                // CopyResource also requires the same subresource topology.
+                if alias_direct_enabled() && from_copy.shape() == to_copy.shape()
+                    && direct_copy_compatible(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
@@ -287,6 +304,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     }
                     let mut rows = [(); 2]
                         .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                    let mut row_counts = [(); 2].map(|()| vec![0u32; parts as usize]);
+                    let mut row_sizes = [(); 2].map(|()| vec![0u64; parts as usize]);
                     let mut bytes = [0u64; 2];
                     // SAFETY: plain queries; the out pointers are ours and
                     // hold `parts` layouts each.
@@ -297,8 +316,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             parts,
                             0,
                             Some(rows[0].as_mut_ptr()),
-                            None,
-                            None,
+                            Some(row_counts[0].as_mut_ptr()),
+                            Some(row_sizes[0].as_mut_ptr()),
                             Some(&mut bytes[0]),
                         );
                         host.device.GetCopyableFootprints(
@@ -307,8 +326,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             parts,
                             0,
                             Some(rows[1].as_mut_ptr()),
-                            None,
-                            None,
+                            Some(row_counts[1].as_mut_ptr()),
+                            Some(row_sizes[1].as_mut_ptr()),
                             Some(&mut bytes[1]),
                         );
                     }
@@ -318,7 +337,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                                 == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                     });
-                    if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
+                    if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1]
+                        || !alike || !alias_row_layout_matches(&row_counts[0], &row_counts[1], &row_sizes[0], &row_sizes[1]) {
                         return false;
                     }
                     let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
