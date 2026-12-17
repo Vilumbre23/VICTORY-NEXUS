@@ -110,6 +110,7 @@ pub(super) struct Verdict {
     /// Pairs compared, and of them those deferring won.
     pub(super) pairs: usize,
     pub(super) wins: usize,
+    pub(super) hold: Duration,
     /// Median over the pairs of the score with our threads over the score
     /// without (below 1: deferring better).
     pub(super) ratio: f64,
@@ -132,7 +133,7 @@ pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
     // Most pairs, and at least half the trial's (a trial of few usable
     // pairs keeps the title's threads).
     let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
-    Verdict { defer, pairs: n, wins, ratio }
+    Verdict { defer, pairs: n, wins, ratio, hold: HOLD }
 }
 
 #[derive(Debug)]
@@ -155,6 +156,7 @@ pub(super) struct Adapt {
     drawn: Option<u64>,
     // An inconclusive retrial must not discard a proven configuration.
     validated: Option<bool>,
+    retry: Duration,
 }
 
 impl Adapt {
@@ -167,6 +169,7 @@ impl Adapt {
             last_ms: None,
             drawn: None,
             validated: None,
+            retry: RETRY,
         }
     }
 
@@ -195,7 +198,7 @@ impl Adapt {
         self.drawn = Some(drawn);
         match &mut self.phase {
             Phase::Keeping { until } => {
-                if now >= *until {
+                if now >= *until && draws.is_some_and(|draws| draws >= FEW_DRAWS) {
                     self.defer = true;
                     self.phase = Phase::Trying {
                         since: now,
@@ -237,11 +240,15 @@ impl Adapt {
                 let mut v = verdict(pairs);
                 let next = if v.pairs * 2 < PAIRS {
                     v.defer = self.validated.unwrap_or(false);
-                    RETRY
+                    let delay = self.retry;
+                    self.retry = (delay * 2).min(HOLD);
+                    delay
                 } else {
+                    self.retry = RETRY;
                     self.validated = Some(v.defer);
                     HOLD
                 };
+                v.hold = next;
                 self.defer = v.defer;
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
@@ -371,8 +378,27 @@ mod tests {
         let first = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 25.0 } else { 40.0 }, 6000));
         assert!(first[0].defer);
         let later = run(&mut a, &mut at, &mut drawn, 74.0, |_, _| (20.0, 100));
-        assert!(!later.is_empty());
-        assert!(later.iter().all(|v| v.pairs == 0 && v.defer));
+        assert!(later.is_empty());
+        assert!(a.defer());
+    }
+
+    #[test]
+    fn nexus_inconclusive_trials_wait_for_gameplay_and_back_off() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let menu = run(&mut a, &mut at, &mut drawn, 40.0, |_, _| (20.0, 100));
+        assert_eq!(menu.len(), 1);
+        assert_eq!(menu[0].pairs, 0);
+        assert_eq!(menu[0].hold, RETRY);
+
+        let world = run(&mut a, &mut at, &mut drawn, 90.0, |defer, _| {
+            (25.0, if defer { 3000 } else { 6000 })
+        });
+        assert!(world.len() >= 3);
+        assert!(world.iter().all(|v| v.pairs == 0));
+        assert_eq!(world[0].hold, RETRY * 2);
+        assert_eq!(world[1].hold, RETRY * 4);
+        assert_eq!(world[2].hold, RETRY * 8);
     }
 
     #[test]
