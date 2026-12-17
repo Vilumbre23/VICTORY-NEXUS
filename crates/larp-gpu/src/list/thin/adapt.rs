@@ -28,8 +28,8 @@
 //! frames is its p97-p98). Only
 //! neighbouring windows of a like load are compared (draws a frame within
 //! [`LIKE_DRAWS`]), as the title's load moves with the camera. Deferring is
-//! kept only if it wins by [`MARGIN`] in most pairs; a tie keeps the title's
-//! threads, which costs less processor time.
+//! kept only if it wins by [`MARGIN`] in most pairs. Without a clear
+//! winner, retain the validated mode or start with the title's threads.
 
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,7 @@ pub(super) struct Verdict {
     /// Pairs compared, and of them those deferring won.
     pub(super) pairs: usize,
     pub(super) wins: usize,
+    pub(super) title_wins: usize,
     pub(super) hold: Duration,
     /// Median over the pairs of the score with our threads over the score
     /// without (below 1: deferring better).
@@ -117,7 +118,7 @@ pub(super) struct Verdict {
 }
 
 /// Decides from pairs of (deferring, not) windows.
-pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
+fn verdict(pairs: &[(Window, Window)], validated: Option<bool>) -> Verdict {
     let mut ratios: Vec<f64> = pairs
         .iter()
         .filter_map(|(on, off)| {
@@ -127,13 +128,19 @@ pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
         })
         .collect();
     let wins = ratios.iter().filter(|&&r| r < 1.0 - MARGIN).count();
+    let title_wins = ratios.iter().filter(|&&r| r > 1.0 / (1.0 - MARGIN)).count();
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
     let ratio = if n == 0 { 1.0 } else if n % 2 == 1 { ratios[n / 2] } else { (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0 };
-    // Most pairs, and at least half the trial's (a trial of few usable
-    // pairs keeps the title's threads).
-    let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
-    Verdict { defer, pairs: n, wins, ratio, hold: HOLD }
+    let comparable = n * 2 >= PAIRS;
+    let defer = if comparable && wins * 2 > n && ratio < 1.0 - MARGIN {
+        true
+    } else if comparable && title_wins * 2 > n && ratio > 1.0 / (1.0 - MARGIN) {
+        false
+    } else {
+        validated.unwrap_or(false)
+    };
+    Verdict { defer, pairs: n, wins, title_wins, ratio, hold: HOLD }
 }
 
 #[derive(Debug)]
@@ -237,9 +244,8 @@ impl Adapt {
                 if pairs.len() < PAIRS {
                     return None;
                 }
-                let mut v = verdict(pairs);
+                let mut v = verdict(pairs, self.validated);
                 let next = if v.pairs * 2 < PAIRS {
-                    v.defer = self.validated.unwrap_or(false);
                     let delay = self.retry;
                     self.retry = (delay * 2).min(HOLD);
                     delay
@@ -320,6 +326,21 @@ mod tests {
             if defer { (if n % 30 == 0 { 80.0 } else { 25.0 }, 6000) } else { (33.0, 6000) }
         });
         assert!(!v[0].defer, "{v:?}");
+    }
+
+    #[test]
+    fn nexus_mixed_retrial_preserves_workers_and_clear_losses_can_switch() {
+        let window = |ms| Window { frames: 20, ms: 20.0 * ms, steps: 0.0, steps_n: 19, draws: 120_000.0, worst: ms };
+        let off = window(50.0);
+        // The R5 log had four comparable pairs, one worker win and a median ratio of 0.997.
+        let mixed = [0.9, 0.994, 1.0, 1.1].map(|ratio| (window(50.0 * ratio), off));
+        let result = verdict(&mixed, Some(true));
+        assert_eq!((result.pairs, result.wins, result.title_wins), (4, 1, 1));
+        assert!((result.ratio - 0.997).abs() < 1e-10);
+        assert!(result.defer);
+        assert!(!verdict(&mixed, None).defer);
+        assert!(!verdict(&[(window(60.0), off); PAIRS], Some(true)).defer);
+        assert!(verdict(&[(window(40.0), off); PAIRS], Some(false)).defer);
     }
 
     #[test]
@@ -418,7 +439,7 @@ mod tests {
     fn windows_of_unlike_load_are_not_compared() {
         let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0 };
         let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0 };
-        let v = verdict(&[(on, off); PAIRS]);
+        let v = verdict(&[(on, off); PAIRS], None);
         assert_eq!(v.pairs, 0);
         assert!(!v.defer);
     }

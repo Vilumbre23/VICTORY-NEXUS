@@ -125,6 +125,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             ours = v.defer,
             pairs = v.pairs,
             ours_better_in = v.wins,
+            title_better_in = v.title_wins,
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
