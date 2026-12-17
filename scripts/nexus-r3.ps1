@@ -34,7 +34,8 @@ if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Canno
 if (& git -C $repo status --porcelain) { throw 'Checkout has local changes.' }
 $runtime = Join-Path $root ('runtime-r3-' + $revision.Substring(0,12))
 $exe = Join-Path $runtime 'vodka.exe'
-$ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '.json')
+$profileName = if ($WithVice) { 'vice' } else { 'clean' }
+$ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
 $game = Split-Path $GameExe -Parent
 foreach ($p in @($GameExe, "$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
     if (!(Test-Path -LiteralPath $p)) { throw "Missing $p. Do not delete the old cache or saves." }
@@ -69,6 +70,19 @@ if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
 $env:LARP_FRAME_GENERATOR = 'fsr'
 $env:LARP_FRAME_RATE = '60'
 $env:LARP_NO_MODS = '1'
+# PrepareRecordedPipelines never calls mods::load_mods. Set the same
+# environment identity as Play, without executing any native plugins.
+    if ($WithVice) {
+        $mods = "$root\mods\vice"
+        foreach ($name in @('ViceHook.dll','Kerosene.asi','Kerosene')) {
+            if (!(Test-Path -LiteralPath "$mods\$name")) { throw "VICE missing: $name" }
+        }
+        if (Test-Path -LiteralPath "$runtime\xinput1_4.dll") { throw 'Duplicate proxy loader beside core; remove conflict before testing VICE.' }
+        if (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi') { throw 'Unexpected other native mods beside core.' }
+        $env:LARP_MODS_DIR = $mods
+        $env:LARP_NO_MODS = '0'
+    }
+
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 function Invoke-Native([string]$Program, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -88,7 +102,10 @@ function Fingerprint {
         revision = $revision
         exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         history = $history
-        profile = 'series-s/1080p/dlss-2of3/fg-off/full/no-depth-all'
+        profile = "series-s/1080p/dlss-2of3/fg-off/full/no-depth-all/$profileName"
+        mods = @(if ($WithVice) {
+            Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+        })
         adapter = @(Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { "$($_.PNPDeviceID)|$($_.DriverVersion)" })
         game = (Get-FileHash -LiteralPath $GameExe -Algorithm SHA256).Hash
         replacement = @(Get-ChildItem -LiteralPath "$runtime\shader-replace" -File -Recurse | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)" })
@@ -97,7 +114,6 @@ function Fingerprint {
     } | ConvertTo-Json -Depth 4 -Compress
 }
 if ($Action -eq 'Prepare') {
-    if ($WithVice) { throw 'Prepare without mods. Use -WithVice only with Play.' }
     if (!(Test-Path -LiteralPath $exe)) {
         if (Test-Path -LiteralPath $runtime) { throw "Incomplete runtime already exists: $runtime" }
         Push-Location $repo
@@ -142,6 +158,10 @@ if ($Action -eq 'Prepare') {
         }
         Remove-Item -LiteralPath $ready
     }
+    if ($WithVice -and ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
+        (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi'))) {
+        throw 'Unexpected native loader beside the newly built runtime.'
+    }
     Set-Location $runtime
     $env:LARP_LOG_FILE = "$root\logs\recorded-R3-$stamp.log"
     Write-Host "Preparing actual recorded pipelines; game remains closed."
@@ -158,16 +178,6 @@ if ($Action -eq 'Prepare') {
     }
     if ((Get-Content -LiteralPath $ready -Raw).Trim() -ne (Fingerprint)) {
         throw 'Pipeline history, graphics settings, executable or driver changed. Run -Action Prepare again; existing blobs are preserved.'
-    }
-    if ($WithVice) {
-        $mods = "$root\mods\vice"
-        foreach ($name in @('ViceHook.dll','Kerosene.asi','Kerosene')) {
-            if (!(Test-Path -LiteralPath "$mods\$name")) { throw "VICE missing: $name" }
-        }
-        if (Test-Path -LiteralPath "$runtime\xinput1_4.dll") { throw 'Duplicate proxy loader beside core; remove conflict before testing VICE.' }
-        if (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi') { throw 'Unexpected other native mods beside core.' }
-        $env:LARP_MODS_DIR = $mods
-        $env:LARP_NO_MODS = '0'
     }
     # Keep the latest story state before every actual gameplay test.
     $saveRoot = "$root\data\7952987A"
