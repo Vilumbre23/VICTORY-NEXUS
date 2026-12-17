@@ -259,17 +259,21 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 
 /// All parts in recording order. Queue planning and synchronous execution
 /// finish using the returned references before the title can reset the list.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+pub(crate) fn host_lists_of<'a>(this: This) -> HostListParts<'a> {
+    host_lists_and_sync(this).0
+}
+
+pub(crate) type HostListParts<'a> = smallvec::SmallVec<[&'a crate::host::HostList; 2]>;
+
+/// Read the parts and their setup dependency under the same recording lock.
+pub(crate) fn host_lists_and_sync<'a>(this: This) -> (HostListParts<'a>, bool) {
     if this.is_null() {
-        return Vec::new();
+        return (HostListParts::new(), false);
     }
     let mut list = locked_recording(this);
     list.borrowed = true;
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect()
-}
-
-pub(crate) fn has_setup_sync(this: This) -> bool {
-    !this.is_null() && locked_recording(this).syncs != 0
+    let hosts = list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect();
+    (hosts, list.syncs != 0)
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of

@@ -392,8 +392,9 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             summaries: Vec::new(),
         };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let hosts: smallvec::SmallVec<[_; 8]> =
+        lists.iter().map(|&list| crate::list::host_lists_and_sync(list)).collect();
+    let counts = hosts.iter().map(|(parts, _)| parts.len()).collect();
     {
         let line = super::line();
         written.extend_from_slice(&line.written);
@@ -401,11 +402,11 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     }
     let index = super::CopyRangeIndex::new(by_copy);
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((written, &index)), &mut textures);
+    let sums: Vec<Summary> = hosts.iter().map(|(parts, setup_sync)| {
+        let mut summary = summary(parts, Some((written, &index)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+        summary.run |= *setup_sync;
         summary
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
