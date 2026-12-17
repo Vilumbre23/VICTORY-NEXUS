@@ -242,6 +242,9 @@ fn gate(queue: &ID3D12CommandQueue) {
         }
     }
     drop(p);
+    // Completed paging requests must not retain their resources during a
+    // potentially long CPU fallback for unrelated requests.
+    drop(retired);
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }
@@ -270,12 +273,33 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
             crate::host::fail(format_args!("device removed before texture descriptor update"));
         }
         if completed >= value {
+            retire_settled(key, &fence, value);
             return;
         }
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
         wait_for(&fence, value);
+        retire_settled(key, &fence, value);
     }
+}
+
+/// Reclaim the exact paging request observed by settle. A concurrent gate
+/// may already have retired it and recycled its fence; never retire a new
+/// request on the strength of an older completion observation.
+fn retire_settled(key: usize, fence: &ID3D12Fence, value: u64) {
+    let mut p = paging();
+    if !p.pending.get(&key).is_some_and(|e| {
+        e.value == value && e.fence.as_raw() == fence.as_raw()
+    }) {
+        return;
+    }
+    let Some(done) = p.pending.remove(&key) else { return; };
+    if reusable_fence(p.free.len(), value) {
+        p.free.push(PagingFence { fence: done.fence.clone(), value });
+    }
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    drop(p);
+    drop(done);
 }
 
 // A null-event wait can block forever inside the driver. Poll only on
