@@ -6590,25 +6590,33 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
-    let mut owners = FastMap::default();
     if late {
-        let line = line();
-        copies.snapshot(&line);
-        if planning && !copies.written.is_empty() {
+        copies.snapshot(&line());
+    }
+    for (i, list) in runs.iter().enumerate() {
+        copies.gather(i, &list.deferred().copies);
+    }
+    if planning && !copies.has_run && !copies.items.is_empty() {
+        let mut owners = FastMap::default();
+        // Only refresh planning consumes this map. Ordinary fills and
+        // copies resolve their actual shadows independently. Don't retain
+        // every in-flight shadow for submissions without a candidate.
+        if refresh_late() && copies.items.iter().any(|t| {
+            t.kind == CardKind::Refresh && t.shadow_ptr != 0
+                && touches(&copies.written, t.from, t.to)
+        }) {
+            // Under the submission lock, the relay can only land writes
+            // between snapshots. A vanished owner is a conservative CPU
+            // fallback in plan_card_order, never a new forwarding source.
+            let line = line();
             for item in &line.line {
                 if let Late::Run(flight) = item {
-                    // Closed ranges count as the copy's they came from.
                     for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                         owners.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
                     }
                 }
             }
         }
-    }
-    for (i, list) in runs.iter().enumerate() {
-        copies.gather(i, &list.deferred().copies);
-    }
-    if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
 }
@@ -6694,14 +6702,14 @@ fn plan_card_order(
     let mut plan = PLANNED.take();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
+    let mut reads = FastSet::<usize>::default();
+    let mut writes = FastSet::<usize>::default();
+    fn take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
         }
         reads.extend(from.iter().copied());
-        writes.push(to);
+        writes.insert(to);
         true
     }
     for (n, t) in items.iter().enumerate() {
@@ -11632,9 +11640,10 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        // reserve is relative to len (zero after clear), not capacity.
+        // Asking only for the capacity difference can leave this vector
+        // undersized and grow it in the middle of preparation.
+        lists.reserve(runs.len().saturating_mul(2));
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
