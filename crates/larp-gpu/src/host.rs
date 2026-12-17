@@ -14006,6 +14006,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -14033,6 +14034,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
@@ -14049,6 +14051,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if len == 0 { return; }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         deferred.note_gpu_write(address, len);
