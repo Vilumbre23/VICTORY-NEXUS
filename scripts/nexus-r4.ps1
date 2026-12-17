@@ -25,6 +25,8 @@ param(
     [ValidateSet('auto','1','0')][string]$DeferredLists = 'auto',
     [ValidateSet('demand','normal','normal-unthrottled','above')][string]$ThinPriority = 'normal-unthrottled',
     [ValidateRange(2,8)][int]$ThinWorkers = 8,
+    [ValidateRange(1,24)][int]$PipelineWorkers = 12,
+    [ValidateRange(1,6)][int]$WorldPipelineWorkers = 3,
     [ValidateSet('all','fast')][string]$ThinCores = 'all',
     [ValidateRange(5,8)][int]$RenderWorkers = 8,
     [ValidateSet('30','40','60')][string]$FrameRate = '60',
@@ -88,8 +90,8 @@ $env:LARP_DLSS_PATH = "$runtime\dlss"
 $env:LARP_FSR_PATH = "$runtime\fsr"
 $env:LARP_LAZY_PIPELINES = '0'
 $env:LARP_PRELOAD_NEXUS = '1'
-$env:LARP_PIPELINE_WORKERS = '12'
-$env:LARP_IN_WORLD_PIPELINE_WORKERS = '3'
+$env:LARP_PIPELINE_WORKERS = [string]$PipelineWorkers
+$env:LARP_IN_WORLD_PIPELINE_WORKERS = [string][math]::Min($WorldPipelineWorkers, $PipelineWorkers)
 # Keep history and shadow casters, not every speculative no-depth PSO.
 $env:LARP_PRELOAD_NO_DEPTH = 'auto'
 $env:LARP_NEXUS_DRAWN_FREE_MB = '4096'
@@ -183,7 +185,7 @@ function Fingerprint {
         # The generated larp-image is a title mapping, not a runtime
         # dependency. Its inputs are the game, core and profile below.
         runtime_dlls = @(Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.dll' | Where-Object Name -notlike 'larp-image-*' | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($runtime.Length))|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
-        profile = "series-s/1080p/$scaleLabel/fg-off/full/no-depth-auto/reserve-4096-6144/split-$($env:LARP_LIGHTING_SPLIT)/$profileName"
+        profile = "series-s/1080p/$scaleLabel/fg-off/full/no-depth-auto/reserve-4096-6144/split-$($env:LARP_LIGHTING_SPLIT)/prewarm-dlss-$(!$NoPrewarmDlss)/$profileName"
         mods = @(if ($WithVice -or $Online) {
             Get-ChildItem -LiteralPath $mods -File | Where-Object Extension -in '.dll','.asi' | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
         })
@@ -193,6 +195,16 @@ function Fingerprint {
         # Title::settings_file replaces the storage directory name, not a child of it.
         title_settings = $(if (Test-Path -LiteralPath "$dataRoot\7952987A\settings.ini" -PathType Leaf) { (Get-FileHash -LiteralPath "$dataRoot\7952987A\settings.ini").Hash } else { 'absent' })
     } | ConvertTo-Json -Depth 4 -Compress
+}
+function Assert-PreparationMemory {
+    # Do not start heavy native preparation under physical-memory pressure.
+    # This does not change paging, cache contents, or other applications.
+    $os = Get-CimInstance Win32_OperatingSystem
+    $free = [math]::Floor([double]$os.FreePhysicalMemory / 1024)
+    Write-Host "Physical RAM available before preparation: $free MB (required $MinFreeRamMB MB)"
+    if ($free -lt $MinFreeRamMB) {
+        throw 'Insufficient available RAM for native pipeline preparation. Close unused applications; the existing cache is preserved.'
+    }
 }
 function PreparationChanges([string]$Previous, [string]$Current) {
     try {
@@ -289,6 +301,7 @@ if ($Action -eq 'Prepare') {
     }
     Set-Location $runtime
     $env:LARP_LOG_FILE = "$root\logs\recorded-R4-$stamp.log"
+    Assert-PreparationMemory
     Write-Host "Preparing actual recorded pipelines; game remains closed."
     Invoke-Native $exe @('prepare-recorded-pipelines',$game)
     # Publish the verified marker only after the full file has been written.
@@ -311,10 +324,7 @@ if ($Action -eq 'Prepare') {
         # History grows in normal gameplay. Revalidate recorded PSOs with
         # the existing executable under the operation lock, never rebuild
         # the core or trust changed cache contents without verification.
-        $os = Get-CimInstance Win32_OperatingSystem
-        if ([math]::Floor([double]$os.FreePhysicalMemory / 1024) -lt $MinFreeRamMB) {
-            throw 'Insufficient available RAM for cache refresh. Close unused applications.'
-        }
+        Assert-PreparationMemory
         Write-Host "Cache-only changes ($($changed -join ', ')); refreshing recorded pipelines without compiling the core."
         Set-Location $runtime
         $env:LARP_LOG_FILE = "$root\logs\recorded-R4-refresh-$stamp.log"
@@ -383,7 +393,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
+    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     $playError = $null
     try {
