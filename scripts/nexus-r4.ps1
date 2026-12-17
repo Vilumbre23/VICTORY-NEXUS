@@ -14,6 +14,7 @@ param(
     [switch]$TraceHitches,
     [switch]$GateRetry,
     [switch]$ReflexOff,
+    [switch]$PrewarmDlss,
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
 )
 $ErrorActionPreference = 'Stop'
@@ -78,6 +79,8 @@ $env:LARP_SUSPEND_GRACE_SECONDS = '8'
 $env:LARP_SAVE_GRACE_SECONDS = '8'
 $env:LARP_NEXUS_PREWARM_INDIRECT = '1'
 $env:LARP_NEXUS_PREWARM_SHARPEN = '1'
+# Experimental: compare separately from the baseline run.
+if ($PrewarmDlss) { $env:LARP_NEXUS_PREWARM_DLSS = '1' }
 if ($GateRetry) { $env:LARP_NEXUS_GATE_RETRY = '1' }
 $env:LARP_FRAME_GENERATOR = 'fsr'
 $env:LARP_FRAME_RATE = '60'
