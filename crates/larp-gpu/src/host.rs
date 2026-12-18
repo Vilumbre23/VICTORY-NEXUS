@@ -9602,14 +9602,7 @@ impl Host {
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
         // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
+        let gpu_holds = unique_buffers_by_key(gpu_holds, |(buffer, _)| buffer.as_raw() as usize);
         for hold in gpu_holds {
             retire(hold);
         }
@@ -19968,23 +19961,21 @@ mod borderless_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (larpcity/larp#5399).
-fn dedup_buffers_by_key<T>(
+/// Deduplicate upload resources by pointer, retaining the first occurrence.
+/// Retirement already accounts for resource sizes; do not query GetDesc on
+/// the submitting thread solely to compute a discarded byte sum.
+fn unique_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
+) -> Vec<T> {
     let mut seen = FastSet::default();
     let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
     for buffer in buffers {
         if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
             unique.push(buffer);
         }
     }
-    (unique, total_bytes)
+    unique
 }
 
 /// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
@@ -19994,14 +19985,7 @@ fn dedup_buffers_by_key<T>(
 /// one retirement each counts each unique buffer's width once. `retire`
 /// itself is unchanged (larpcity/larp#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, _bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
+    let unique = unique_buffers_by_key(buffers, |b| b.as_raw() as usize);
     for buffer in unique {
         retire(buffer);
     }
@@ -20042,10 +20026,10 @@ mod mip_texture_tests {
 
 #[cfg(test)]
 mod mips_retire_batch_tests {
-    use super::dedup_buffers_by_key;
+    use super::unique_buffers_by_key;
 
     #[test]
-    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+    fn nexus_deduplicates_uploads_and_keeps_first_resource_hold() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct Buf {
             ptr: usize,
@@ -20057,14 +20041,12 @@ mod mips_retire_batch_tests {
         let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
 
         let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
-
+        let unique = unique_buffers_by_key(input, |b| b.ptr);
         assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
 
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
-        assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
+        let later_hold = Buf { ptr: arena_a.ptr, bytes: 1 };
+        assert_eq!(unique_buffers_by_key([arena_a, later_hold], |b| b.ptr), vec![arena_a]);
+        assert!(unique_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr).is_empty());
     }
 }
 
