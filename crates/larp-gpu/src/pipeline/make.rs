@@ -719,9 +719,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             self.report_drops();
 
-            // Clear any interrupted warm-only pass, blob name and sampler notes
-            // before this same thread takes the next job.
-            let _ = super::blobs::unless_on_disk(false, || ());
+            // Clear the interrupted description's blob name and sampler notes
+            // before the thread takes its next job. The warm guard already unwound.
             forget_described();
             let message = panic.downcast_ref::<String>().map(String::as_str)
                 .or_else(|| panic.downcast_ref::<&'static str>().copied())

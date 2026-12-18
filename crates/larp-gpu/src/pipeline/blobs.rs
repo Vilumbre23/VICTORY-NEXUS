@@ -494,10 +494,46 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
-    let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    struct Restore<'a> {
+        state: &'a std::cell::Cell<(bool, bool)>,
+        previous: (bool, bool),
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.state.set(self.previous);
+        }
+    }
+    WARMING.with(|state| {
+        let _restore = Restore { state, previous: state.replace((warming, false)) };
+        let made = make();
+        (made, state.get().1)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_pipeline_warm_flags_are_scoped_across_nested_calls_and_panics() {
+    WARMING.set((false, false));
+    let outer = unless_on_disk(true, || {
+        assert_eq!(WARMING.get(), (true, false));
+        WARMING.set((true, true));
+        let inner = unless_on_disk(false, || {
+            assert_eq!(WARMING.get(), (false, false));
+            12
+        });
+        assert_eq!(inner, (12, false));
+        assert_eq!(WARMING.get(), (true, true));
+        let _ = std::panic::catch_unwind(|| unless_on_disk(false, || panic!("compile refused")));
+        assert_eq!(WARMING.get(), (true, true));
+        42
+    });
+    assert_eq!(outer, (42, true));
+    let _ = std::panic::catch_unwind(|| unless_on_disk(true, || {
+        WARMING.set((true, true));
+        panic!("translation interrupted");
+    }));
+    assert_eq!(WARMING.get(), (false, false));
+    assert_eq!(unless_on_disk(false, || 7), (7, false));
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
