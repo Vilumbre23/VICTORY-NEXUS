@@ -20378,6 +20378,10 @@ fn nexus_copy_range_index_matches_linear_overlap_queries() {
 fn indirect_scratch_capacity(previous: u64, required: u64) -> Option<u64> {
     const ALIGN: u64 = 64 << 10;
     let exact = required.max(ALIGN).checked_next_multiple_of(ALIGN)?;
+    // Reuse the current capacity when it already covers the request.
+    if previous >= exact && previous.is_multiple_of(ALIGN) {
+        return Some(previous);
+    }
     Some(previous.checked_mul(2).and_then(|n| n.max(exact).checked_next_multiple_of(ALIGN)).unwrap_or(exact))
 }
 
@@ -20386,6 +20390,8 @@ fn indirect_scratch_capacity(previous: u64, required: u64) -> Option<u64> {
 fn nexus_indirect_scratch_capacity_does_not_wrap() {
     assert_eq!(indirect_scratch_capacity(0, 1), Some(65536));
     assert_eq!(indirect_scratch_capacity(65536, 65537), Some(131072));
+    assert_eq!(indirect_scratch_capacity(131072, 65536), Some(131072));
+    assert_eq!(indirect_scratch_capacity(131072, 131072), Some(131072));
     assert_eq!(indirect_scratch_capacity(u64::MAX, 65537), Some(131072));
     assert_eq!(indirect_scratch_capacity(0, u64::MAX), None);
 }
