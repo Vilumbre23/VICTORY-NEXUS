@@ -1891,6 +1891,11 @@ fn rank_batch(pending: &mut [Arc<Recording>], by_size: bool) {
     let mut keys = [(false, 0u64); 16];
     for i in 0..pending.len() {
         let key = work_key(&pending[i], by_size);
+        // Already ordered batches need neither a search nor a rotation.
+        if i == 0 || keys[i - 1] >= key {
+            keys[i] = key;
+            continue;
+        }
         let at = keys[..i].partition_point(|&other| other >= key);
         keys.copy_within(at..i, at + 1);
         keys[at] = key;
@@ -3575,7 +3580,7 @@ mod scheduler_tests {
 
     #[test]
     fn nexus_batch_rank_is_stable_at_inline_boundary() {
-        for n in 0..=18 {
+        for n in 0..=32 {
             let mut batch: Vec<_> = (0..n).map(|i| {
                 let r = job(true);
                 r.handed_words.store((i * 7 % 5 + 1) as u64, Release);
