@@ -429,7 +429,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        // Identity order is common. Repeated or partial lists still
+        // require the full membership check on a positional miss.
+        if ran.get(i) != Some(&i) && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -806,15 +808,29 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
+    detach_inner(lists, lists.len() > 1)
+}
+
+/// The split planner already rejected duplicate non-null pointers before
+/// acquiring any recording. A contiguous subgroup remains unique.
+pub(crate) fn detach_unique(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    #[cfg(debug_assertions)]
+    {
+        let mut seen = crate::host::FastSet::default();
+        debug_assert!(lists.iter().copied().filter(|l| !l.is_null()).all(|l| seen.insert(l)));
+    }
+    detach_inner(lists, false)
+}
+
+fn detach_inner(lists: &[This], track_duplicates: bool) -> (Vec<Detached>, Vec<usize>) {
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len().min(32));
     let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(places) = seen.get(&this) {
+        if track_duplicates && let Some(places) = seen.get(&this) {
             order.extend(places.clone());
             continue;
         }
@@ -836,7 +852,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         });
         let places = start..taken.len();
         order.extend(places.clone());
-        seen.insert(this, places);
+        if track_duplicates {
+            seen.insert(this, places);
+        }
     }
     (taken, order)
 }

@@ -101,6 +101,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // NEXUS scheduling and shutdown controls never change a PSO's description.
     "LARP_NEXUS_PREWARM_INDIRECT",
     "LARP_NEXUS_PREWARM_SHARPEN",
+    // These affect the post-process filter and its constants, not title PSOs.
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
     "LARP_NEXUS_PREWARM_DLSS",
     "LARP_NEXUS_GATE_RETRY",
     "LARP_NEXUS_DRAWN_FREE_MB",
@@ -934,7 +937,7 @@ mod tests {
 
     #[test]
     fn nexus_runtime_controls_do_not_invalidate_manifest() {
-        for key in ["LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_PREWARM_SHARPEN", "LARP_NEXUS_PREWARM_DLSS", "LARP_NEXUS_GATE_RETRY",
+        for key in ["LARP_SHARPENING", "LARP_SHARPENER", "LARP_NEXUS_PREWARM_INDIRECT", "LARP_NEXUS_PREWARM_SHARPEN", "LARP_NEXUS_PREWARM_DLSS", "LARP_NEXUS_GATE_RETRY",
             "LARP_SUSPEND_GRACE_SECONDS", "LARP_SAVE_GRACE_SECONDS",
             "LARP_NEXUS_DRAWN_FREE_MB", "LARP_NEXUS_UNSEEN_FREE_MB", "LARP_NEXUS_RECHECK_PRELOAD", "LARP_NEXUS_TRIM_UNUSED"] {
             assert!(!affects_blobs(OsStr::new(key)));

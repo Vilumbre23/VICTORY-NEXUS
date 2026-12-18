@@ -533,13 +533,18 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        // Stamps are monotone. Reserve once under ORDER even after a
+        // long-running list has held thousands of descriptors. The caller
+        // still releases resources after unlocking, in retirement order.
+        if self.ended.front().is_none_or(|(stamp, _)| *stamp >= oldest) {
+            return Vec::new();
         }
-        ready
+        let count = if self.ended.back().is_some_and(|(stamp, _)| *stamp < oldest) {
+            self.ended.len()
+        } else {
+            self.ended.partition_point(|(stamp, _)| *stamp < oldest)
+        };
+        self.ended.drain(..count).map(|(_, item)| item).collect()
     }
 }
 

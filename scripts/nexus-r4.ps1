@@ -32,9 +32,18 @@ param(
     [ValidateSet('30','40','60')][string]$FrameRate = '60',
     [switch]$LightingSplits,
     [switch]$FullTests,
-    [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
+    [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336,
+    [switch]$Baseline
 )
 $ErrorActionPreference = 'Stop'
+# Clean story profile for the 14700 / RTX 3060. Preserve explicit
+# overrides and leave online and modded sessions on their existing policy.
+$crowd = !$Baseline -and !$Online -and !$WithVice
+if ($crowd) {
+    if (!$PSBoundParameters.ContainsKey('DeferredLists')) { $DeferredLists = '1' }
+    if (!$PSBoundParameters.ContainsKey('ThinPriority')) { $ThinPriority = 'demand' }
+    if (!$PSBoundParameters.ContainsKey('ReflexOff')) { $ReflexOff = $true }
+}
 # Native tools run from the runtime, but a chained Play must resolve
 # relative paths from the directory where Prepare was invoked.
 $callerLocation = (Get-Location).Path
@@ -69,6 +78,7 @@ if ($Online) {
 $profileName = if ($Online) { 'revived-173' } elseif ($WithVice) { 'vice' } else { 'clean' }
 if ($OnlineKeyboard) { $profileName += '-keyboard' }
 if ($ReflexOff) { $profileName += '-reflex-off' }
+if ($crowd) { $profileName += '-crowd' }
 $scaleLabel = if ($UltraQuality) { 'dlss-077' } else { 'dlss-2of3' }
 if ($UltraQuality) { $profileName += '-ultra-quality' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
@@ -101,6 +111,14 @@ $env:LARP_NEXUS_DRAWN_FREE_MB = '4096'
 $env:LARP_NEXUS_UNSEEN_FREE_MB = '6144'
 $env:LARP_NEXUS_RECHECK_PRELOAD = '1'
 $env:LARP_NEXUS_TRIM_UNUSED = '1'
+if ($crowd) {
+    # Bounded by the engine (64 cut states, 128 siblings) and its RAM/VRAM guards.
+    $env:LARP_WARM_SIBLINGS = '1'
+    $env:LARP_CUT_PSO_PRELOAD = '1'
+    $env:LARP_SUBRENDER_FAST_POP = '1'
+    $env:LARP_SHARPENER = 'rcas'
+    $env:LARP_SHARPENING = '0.3'
+}
 $env:LARP_REFLEX = if ($ReflexOff) { 'off' } else { 'on' }
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_UPSCALER = 'dlss'
@@ -261,7 +279,7 @@ if ($Action -eq 'Prepare') {
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc')
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc')
                 } else {
-                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','nexus_')
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','--','--test-threads=1','nexus_','host::sendprep::','list::thin::','singleton_queries_match','repeated_list_waits','gathered_steps_match','descriptor::stage::')
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
                 }
             } finally {
@@ -404,7 +422,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R4 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
+    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     # Backups and launcher initialization can consume memory after the first check.
     $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)

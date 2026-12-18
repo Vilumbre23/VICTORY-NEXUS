@@ -1934,7 +1934,12 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_SUBMIT_LOCK: usize = 10;
+const HITCH_BEFORE_STEPS: usize = 11;
+const HITCH_STEPS: usize = 12;
+const HITCH_UPLOAD: usize = 13;
+const HITCH_SETTLE: usize = 14;
+static HITCH_US: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -6071,6 +6076,8 @@ enum Late {
 }
 
 struct Line {
+    // Changed under LINE whenever either joined write index changes.
+    write_version: u64,
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
     /// (address, end), in order and joined.
@@ -6107,6 +6114,7 @@ struct Line {
 unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
+    write_version: 0,
     line: Vec::new(),
     written: Vec::new(),
     by_copy: Vec::new(),
@@ -6597,7 +6605,8 @@ struct SubmitCopies {
     items: Vec<CardStep>,
     has_run: bool,
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
-    gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>>,
+    gpu_writes: FastMap<usize, smallvec::SmallVec<[(usize, usize, usize); 2]>>,
+    write_version: Option<u64>,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     spans: Vec<RefreshSpan>,
@@ -6653,16 +6662,42 @@ impl SubmitCopies {
         self.items.clear();
         self.has_run = false;
         self.gpu_writes.reuse();
-        self.written.clear();
-        self.by_copy.clear();
+        // Retain numeric ranges only. They cannot be used until the next
+        // submission verifies their version under LINE.
+        if self.written.capacity() > KEEP_BYTES / std::mem::size_of::<(usize, usize)>()
+            || self.by_copy.capacity() > KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>()
+        {
+            self.write_version = None;
+            self.written.reuse();
+            self.by_copy.reuse();
+        } else if self.write_version.is_none() {
+            self.written.clear();
+            self.by_copy.clear();
+        }
         self.spans.clear();
         self.by_shadow.reuse();
         self.writes.clear();
     }
 
     fn snapshot(&mut self, line: &Line) {
-        self.written.clone_from(&line.written);
-        self.by_copy.clone_from(&line.by_copy);
+        self.refresh_ranges(line.write_version, &line.written, &line.by_copy);
+    }
+
+    fn refresh_ranges(&mut self, version: u64, written: &[(usize, usize)], owners: &[(usize, usize, usize)]) {
+        if self.write_version == Some(version) {
+            return;
+        }
+        self.written.clear();
+        self.by_copy.clear();
+        self.written.extend_from_slice(written);
+        self.by_copy.extend_from_slice(owners);
+        self.write_version = Some(version);
+    }
+
+    fn forget_ranges(&mut self) {
+        self.write_version = None;
+        self.written.clear();
+        self.by_copy.clear();
     }
 }
 
@@ -6675,6 +6710,8 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     let planning = late && (copy_late() || refresh_late() || fill_late());
     if late {
         copies.snapshot(&line());
+    } else {
+        copies.forget_ranges();
     }
     for (i, list) in runs.iter().enumerate() {
         copies.gather(i, &list.deferred().copies);
@@ -10821,6 +10858,7 @@ impl Host {
             let mut line = line();
             let Line {
                 line: items,
+                write_version,
                 written,
                 by_copy,
                 lists,
@@ -10851,6 +10889,7 @@ impl Host {
             }
             join_ranges(written, []);
             join_copy_ranges(by_copy, []);
+            *write_version = write_version.wrapping_add(1);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -11463,11 +11502,12 @@ impl Host {
         };
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            let Line { line: items, write_version, written, by_copy, lists: flying, .. } = &mut *line;
             // With no new writes the published index is already current.
             if append_flight_writes(written, by_copy, &sent.back, &sent.backs, &sent.closed) {
                 join_ranges(written, []);
                 join_copy_ranges(by_copy, []);
+                *write_version = write_version.wrapping_add(1);
                 in_air_changed(written, by_copy);
             }
             *flying += order.len();
@@ -11560,11 +11600,12 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            let Line { line: items, write_version, written, by_copy, lists: flying, .. } = &mut *line;
             // With no new writes the published index is already current.
             if append_flight_writes(written, by_copy, &sent.back, &sent.backs, &sent.closed) {
                 join_ranges(written, []);
                 join_copy_ranges(by_copy, []);
+                *write_version = write_version.wrapping_add(1);
                 in_air_changed(written, by_copy);
             }
             *flying += 1;
@@ -11630,7 +11671,6 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
-        #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -11640,6 +11680,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        note_hitch_us(HITCH_SUBMIT_LOCK, (locked - called).as_micros() as u64);
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -11879,6 +11920,7 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
+        let steps_start = std::time::Instant::now();
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
             let mut waits = FastMap::<usize, Vec<_>>::default();
@@ -12027,6 +12069,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let upload_start = std::time::Instant::now();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -12127,6 +12170,12 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        // Wall-time slices include settlement. Report that nested wait
+        // separately since the asynchronous prep counter excludes it.
+        note_hitch_us(HITCH_BEFORE_STEPS, (steps_start - started).as_micros() as u64);
+        note_hitch_us(HITCH_STEPS, (upload_start - steps_start).as_micros() as u64);
+        note_hitch_us(HITCH_UPLOAD, (prepared - upload_start).as_micros() as u64);
+        note_hitch_us(HITCH_SETTLE, settled.as_micros() as u64);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -16086,6 +16135,11 @@ impl Meter {
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                    submit_lock_ms = format_args!("{:.1}", h_us[HITCH_SUBMIT_LOCK] as f64 / 1e3),
+                    before_steps_ms = format_args!("{:.1}", h_us[HITCH_BEFORE_STEPS] as f64 / 1e3),
+                    steps_ms = format_args!("{:.1}", h_us[HITCH_STEPS] as f64 / 1e3),
+                    upload_ms = format_args!("{:.1}", h_us[HITCH_UPLOAD] as f64 / 1e3),
+                    settle_ms = format_args!("{:.1}", h_us[HITCH_SETTLE] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
@@ -19320,6 +19374,24 @@ mod lazy_touch_and_submit_tests {
         assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
         assert_eq!(pool[1].1, Some(33));
         assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+    }
+
+    #[test]
+    fn nexus_ranges_survive_reuse_but_not_landing_or_sync() {
+        let mut c = SubmitCopies::default();
+        c.refresh_ranges(1, &[(1, 8)], &[(10, 1, 8)]);
+        c.reset();
+        c.refresh_ranges(1, &[(1, 8)], &[(10, 1, 8)]);
+        assert_eq!(c.written, [(1, 8)]);
+        c.refresh_ranges(2, &[(1, 8)], &[(12, 1, 8)]);
+        assert_eq!(c.by_copy, [(12, 1, 8)]);
+        c.refresh_ranges(3, &[], &[]);
+        assert!(c.written.is_empty() && c.by_copy.is_empty());
+        c.refresh_ranges(4, &[(2, 9)], &[(0, 2, 9)]);
+        c.forget_ranges();
+        assert!(c.written.is_empty() && c.by_copy.is_empty() && c.write_version.is_none());
+        c.refresh_ranges(4, &[(2, 9)], &[(0, 2, 9)]);
+        assert_eq!(c.by_copy, [(0, 2, 9)]);
     }
 
     #[test]

@@ -574,11 +574,29 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    // Release the TLS borrow before querying the kernel. Re-entry gets
+    // its own empty buffer and cannot overwrite the current page spans.
+    thread_local! {
+        static PIECES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut pieces = PIECES.take();
+    let covered = collect_page_runs(ranges, allow_singletons, &mut pieces);
+    crate::host::Reuse::reuse(&mut pieces);
+    PIECES.set(pieces);
+    covered
+}
+
+fn collect_page_runs(
+    ranges: &[(usize, usize)],
+    allow_singletons: bool,
+    pieces: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    pieces.extend(ranges.iter()
         .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))));
     // Aliased host views can yield identical page spans. The complete
     // submission pass already asks singletons, so duplicate spans need
     // neither another known-view lookup nor a second failed split query.
@@ -624,7 +642,7 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
-        ask_singletons(&pieces, &mut covered, ask_kernel);
+        ask_singletons(pieces, &mut covered, ask_kernel);
     }
     merge_page_intervals(&mut covered);
     covered

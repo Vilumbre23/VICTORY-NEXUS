@@ -1863,13 +1863,32 @@ fn largest_first() -> bool {
 
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
+// Sample each changing weight once. Sorting directly by remaining_work
+// would compare inconsistent values as translators finish chunks.
+fn rank_batch(pending: &mut [Arc<Recording>], by_size: bool) {
+    if pending.len() > 16 {
+        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        return;
+    }
+    let mut keys = [(false, 0u64); 16];
+    for i in 0..pending.len() {
+        let key = work_key(&pending[i], by_size);
+        let at = keys[..i].partition_point(|&other| other >= key);
+        keys.copy_within(at..i, at + 1);
+        keys[at] = key;
+        if at != i {
+            pending[at..=i].rotate_right(1);
+        }
+    }
+}
+
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize, Option<PendingRanks>) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        rank_batch(pending, by_size);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     // Allocate and rank heavy batches before excluding every translator.
@@ -1915,13 +1934,14 @@ fn promote_pending(
     (first, wake, ranks)
 }
 
-type PendingRanks = std::collections::HashMap<*const Recording, usize>;
+type PendingRanks = crate::host::FastMap<*const Recording, usize>;
 
 // Rank once per submission, outside READY. Subsequent steals scan the
 // queue once rather than comparing every pending list against every queued
 // list while excluding the translator workers.
 fn pending_ranks(pending: &[Arc<Recording>]) -> PendingRanks {
-    let mut ranks = std::collections::HashMap::with_capacity(pending.len());
+    let mut ranks = PendingRanks::default();
+    ranks.reserve(pending.len());
     for (rank, rec) in pending.iter().enumerate() {
         ranks.entry(Arc::as_ptr(rec)).or_insert(rank);
     }
@@ -3532,6 +3552,21 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn nexus_batch_rank_is_stable_at_inline_boundary() {
+        for n in 0..=18 {
+            let mut batch: Vec<_> = (0..n).map(|i| {
+                let r = job(true);
+                r.handed_words.store((i * 7 % 5 + 1) as u64, Release);
+                r
+            }).collect();
+            let mut reference = batch.clone();
+            reference.sort_by_key(|r| std::cmp::Reverse(work_key(r, true)));
+            rank_batch(&mut batch, true);
+            assert!(batch.iter().zip(&reference).all(|(a, b)| Arc::ptr_eq(a, b)));
+        }
     }
 
     #[test]
