@@ -35,6 +35,9 @@ param(
     [ValidateRange(8192,24576)][int]$MinFreeRamMB = 14336
 )
 $ErrorActionPreference = 'Stop'
+# Native tools run from the runtime, but a chained Play must resolve
+# relative paths from the directory where Prepare was invoked.
+$callerLocation = (Get-Location).Path
 $repo = Split-Path $PSScriptRoot -Parent
 $root = Split-Path $repo -Parent
 # Serialize Prepare and Play, even if two consoles pass the process check
@@ -434,5 +437,8 @@ if ($Action -eq 'Prepare') {
 } finally {
     try {
         Get-ChildItem Env: | Where-Object Name -like 'REVIVED_*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-    } finally { $operationLock.Dispose() }
+    } finally {
+        try { Set-Location -LiteralPath $callerLocation }
+        finally { $operationLock.Dispose() }
+    }
 }
