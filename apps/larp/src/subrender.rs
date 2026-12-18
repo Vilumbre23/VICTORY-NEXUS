@@ -2029,8 +2029,15 @@ fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, ou
                     heavy_n += 1;
                 }
             }
-            heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
             let take_n = heavy_n.min(limit);
+            // Only the hoisted prefix needs ordering; the remainder is emitted in FIFO order.
+            let order = |a: &(usize, u32, u8), b: &(usize, u32, u8)| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2));
+            if take_n > 0 {
+                if take_n < heavy_n {
+                    heavy[..heavy_n].select_nth_unstable_by(take_n, order);
+                }
+                heavy[..take_n].sort_unstable_by(order);
+            }
             let mut chosen = [false; 128];
             let mut out_len = 0usize;
             for j in 0..take_n {
