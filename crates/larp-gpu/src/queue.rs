@@ -487,14 +487,51 @@ fn release_held_flagged(all: bool, by: Releaser) {
     }
 }
 
-/// One pass over the waiting queues, [`RELEASING`] held by the caller.
+/// Give resolvable title fences a full pass before the present's fallback,
+/// including when late submission is off. A signal from another queue can
+/// satisfy a wait in this pass; don't force it just because its queue was
+/// earlier in the snapshot. The caller keeps RELEASING through both passes.
+fn drain_waiting_ordered(force: bool, remaining: impl FnOnce() -> bool, mut pass: impl FnMut(bool)) {
+    pass(false);
+    if force && remaining() {
+        pass(true);
+    }
+}
+
 fn drain_held(all: bool) {
+    drain_waiting_ordered(all, || WAITING_LEN.load(Ordering::Acquire) != 0, drain_held_pass);
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_present_retries_naturally_before_forcing_any_remaining_waits() {
+    use std::cell::Cell;
+    for (force, resolves) in [(false, false), (true, true), (true, false)] {
+        let pending = Cell::new(true);
+        let mut calls = Vec::new();
+        drain_waiting_ordered(force, || pending.get(), |forced| {
+            calls.push(forced);
+            if resolves || forced {
+                pending.set(false);
+            }
+        });
+        if force && !resolves {
+            assert_eq!(calls, [false, true]);
+        } else {
+            assert_eq!(calls, [false]);
+        }
+        assert_eq!(pending.get(), !force && !resolves);
+    }
+}
+
+/// Reach a fixed point over the waiting queues with RELEASING held.
+fn drain_held_pass(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues: smallvec::SmallVec<[usize; 8]> = lock(&WAITING).iter().copied().collect();
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -1128,12 +1165,6 @@ extern "system" fn present(
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
-    // The present is sent ahead too: what waits for a value a flight will
-    // write runs behind that flight, and nothing is settled here; what a
-    // queue holds runs in its own order before anything is forced.
-    if crate::host::late() {
-        release_held(false, Releaser::Present);
-    }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
     //
@@ -1162,10 +1193,16 @@ extern "system" fn present(
         // A title fence can be signalled by another queue just as a CPU
         // gate can be written by a job. Give both one non-forced retry.
         // Never hold a queue lock across the scheduling opportunity.
-        let at_value = *lock(&STANDS_AT_VALUE.0);
-        std::thread::yield_now();
         release_held(false, Releaser::Present);
-        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        let still_waiting = WAITING_LEN.load(Ordering::Acquire) != 0;
+        let at_value = *lock(&STANDS_AT_VALUE.0);
+        if still_waiting {
+            std::thread::yield_now();
+        }
+        if still_waiting {
+            release_held(false, Releaser::Present);
+        }
+        if still_waiting && WAITING_LEN.load(Ordering::Acquire) == 0 {
             static RECOVERED: AtomicU64 = AtomicU64::new(0);
             let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
             if count.is_power_of_two() {
