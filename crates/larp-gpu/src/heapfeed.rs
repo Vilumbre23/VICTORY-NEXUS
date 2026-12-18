@@ -2672,7 +2672,8 @@ fn check() {
     let skip = [transient];
     // The bytes that differ, by named part; the last count is of those in
     // none.
-    let mut by_part = vec![0u64; feed.regions.len() + 1];
+    let debug = tracing::enabled!(tracing::Level::DEBUG);
+    let mut by_part = if debug { vec![0u64; feed.regions.len() + 1] } else { Vec::new() };
     let own = |at: usize| {
         let i = feed.cards_own.partition_point(|&(_, b)| b <= at);
         feed.cards_own.get(i).is_some_and(|&(a, _)| a <= at)
@@ -2703,17 +2704,19 @@ fn check() {
                         pages += 1;
                     }
                     in_own += u64::from(own(address));
-                    let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
-                    by_part[part.unwrap_or(feed.regions.len())] += 1;
-                    if first.len() < 16 {
-                        first.push((address, went, is));
+                    if debug {
+                        let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
+                        by_part[part.unwrap_or(feed.regions.len())] += 1;
+                        if first.len() < 16 {
+                            first.push((address, went, is));
+                        }
                     }
                 }
             }
             at += n;
         }
     }
-    let report = (bytes > 0 || unread > 0) && tracing::enabled!(tracing::Level::DEBUG);
+    let report = (bytes > 0 || unread > 0) && debug;
     let parts: Vec<String> = if report {
         by_part.iter()
             .enumerate()
