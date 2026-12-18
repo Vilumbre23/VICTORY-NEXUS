@@ -1261,6 +1261,29 @@ fn wake_workers(wake_count: usize) {
     }
 }
 
+/// Do not hold the recording mutex across a thread-priority change. A
+/// translator can finish during donation, so check the same predicate
+/// again with the mutex held before waiting on the condition variable.
+fn wait_after_donation<'a, T>(
+    mutex: &'a Mutex<T>,
+    changed: &Condvar,
+    mut guard: std::sync::MutexGuard<'a, T>,
+    timeout: std::time::Duration,
+    donate: Option<impl FnOnce()>,
+    finished: impl FnOnce() -> bool,
+) -> (std::sync::MutexGuard<'a, T>, bool) {
+    if let Some(donate) = donate {
+        drop(guard);
+        donate();
+        guard = held(mutex);
+    }
+    if finished() {
+        return (guard, true);
+    }
+    let (guard, result) = changed.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+    (guard, !result.timed_out())
+}
+
 /// Optional per-submission wall times. Worker activity can overlap every
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
@@ -1488,29 +1511,37 @@ impl Recording {
                 return;
             }
             // A claim can race the worker that takes the next chunk.
-            self.wait_for_change(inner, whole, std::time::Duration::from_millis(2));
+            self.wait_for_change(inner, (!whole).then_some(target), std::time::Duration::from_millis(2));
         }
     }
 
     fn wait_for_change(
         &self,
         mut inner: std::sync::MutexGuard<'_, Inner>,
-        whole: bool,
+        target: Option<u64>,
         timeout: std::time::Duration,
     ) -> bool {
-        if !whole {
+        if target.is_some() {
             inner.progress_waiters += 1;
         }
         self.waiters.fetch_add(1, AcqRel);
-        // Publish the waiter before donating so the next chunk cannot
-        // mistake this for a completed external call and immediately demote.
-        boost_owner(self, true);
-        let (mut inner, result) = self.moved.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner());
+        // Publish the waiter before donating. If no worker owns the list
+        // yet, it will see the waiter when it starts translating.
+        let donate = (priority_mode().peak_priority() != 0 && self.owner.load(Acquire) != 0)
+            .then_some(|| boost_owner(self, true));
+        let (mut inner, notified) = wait_after_donation(
+            &self.inner,
+            &self.moved,
+            inner,
+            timeout,
+            donate,
+            || target.map_or_else(|| self.done(), |n| self.translated.load(Acquire) >= n),
+        );
         self.waiters.fetch_sub(1, Release);
-        if !whole {
+        if target.is_some() {
             inner.progress_waiters -= 1;
         }
-        !result.timed_out()
+        notified
     }
 
     fn run_guarded(self: &Arc<Self>) {
@@ -2197,7 +2228,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                let notified = target.wait_for_change(inner, None, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
                 }
@@ -3820,6 +3851,36 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn nexus_thin_completion_during_priority_donation_does_not_sleep() {
+        let lock = Mutex::new(());
+        let changed = Condvar::new();
+        let completed = AtomicBool::new(false);
+        let donate = || {
+            // Emulate the worker publishing progress and notifying before
+            // the waiter has entered wait_timeout.
+            let _guard = lock.try_lock().expect("worker must acquire the mutex during donation");
+            completed.store(true, Release);
+            changed.notify_all();
+        };
+        let (_guard, ready) = wait_after_donation(
+            &lock, &changed, held(&lock), std::time::Duration::ZERO, Some(donate),
+            || completed.load(Acquire),
+        );
+        assert!(ready);
+    }
+
+    #[test]
+    fn nexus_thin_unfinished_donation_still_times_out_for_a_fresh_claim() {
+        let lock = Mutex::new(());
+        let changed = Condvar::new();
+        let (_guard, ready) = wait_after_donation(
+            &lock, &changed, held(&lock), std::time::Duration::ZERO, Some(|| {}),
+            || false,
+        );
+        assert!(!ready);
+    }
+
+    #[test]
     fn partial_and_close_waiters_are_notified_before_timeout() {
         let rec = job(false);
         // Exercise the real worker with a CPU-only back list. A live D3D
@@ -3841,7 +3902,7 @@ mod scheduler_tests {
                     let mut inner = held(&r.inner);
                     tx.send(()).unwrap();
                     while if whole { !r.done() } else { r.translated.load(Acquire) == 0 } {
-                        assert!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)));
+                        assert!(r.wait_for_change(inner, (!whole).then_some(1), std::time::Duration::from_secs(5)));
                         inner = held(&r.inner);
                     }
                 });
