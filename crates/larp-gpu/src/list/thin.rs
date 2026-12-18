@@ -762,6 +762,24 @@ fn work_key(r: &Recording, by_size: bool) -> (bool, u64) {
 }
 
 fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
+    // With FIFO weights, the first required non-graphics list is unbeatable.
+    // Keep the first graphics list as a fallback; stop searching at the first
+    // higher-priority queue rather than scanning the remaining READY entries.
+    if !by_size {
+        let mut graphics = None;
+        let mut other = None;
+        for (i, recording) in ready.iter().enumerate() {
+            if !recording.required.load(Acquire) {
+                continue;
+            }
+            if recording.kind != 0 {
+                other = Some(i);
+                break;
+            }
+            graphics.get_or_insert(i);
+        }
+        return ready.remove(other.or(graphics)?);
+    }
     let (index, _) = ready.iter().enumerate()
         .filter(|(_, r)| r.required.load(Acquire))
         .min_by_key(|(_, r)| std::cmp::Reverse(work_key(r, by_size)))?;
@@ -1890,7 +1908,8 @@ fn promote_pending(
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         rank_batch(pending, by_size);
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    // Provision the entire batch outside READY, including spills beyond eight.
+    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::with_capacity(pending.len());
     // Allocate and rank heavy batches before excluding every translator.
     // A recording that completes meanwhile cannot re-enter READY.
     let ranks = (pending.len() >= 4).then(|| pending_ranks(pending));
@@ -3683,6 +3702,24 @@ mod scheduler_tests {
         for expected in [&a, &b, &c, &d] {
             assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn nexus_fifo_required_prefers_non_graphics_and_preserves_ties() {
+        let graphics = job(true);
+        let other_a = Arc::new(Recording::new(1));
+        let other_b = Arc::new(Recording::new(2));
+        other_a.required.store(true, Release);
+        other_b.required.store(true, Release);
+        let background = Arc::new(Recording::new(1));
+        let mut queue = VecDeque::from([
+            background.clone(), graphics.clone(), other_a.clone(), other_b.clone(),
+        ]);
+        for expected in [&other_a, &other_b, &graphics] {
+            assert!(Arc::ptr_eq(&take_required(&mut queue, false).unwrap(), expected));
+        }
+        assert!(take_required(&mut queue, false).is_none());
+        assert!(Arc::ptr_eq(&queue[0], &background));
     }
 
     #[test]
