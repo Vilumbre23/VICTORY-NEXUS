@@ -218,9 +218,18 @@ fn gate(queue: &ID3D12CommandQueue) {
     let mut retired = smallvec::SmallVec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
+    // Another submitter may have drained the table while we acquired the lock.
+    if p.pending.is_empty() {
+        return;
+    }
     if !prune(&mut p, &mut retired) {
         drop(p);
         crate::host::fail(format_args!("device removed before texture residency gate"));
+    }
+    if p.pending.is_empty() {
+        drop(p);
+        drop(retired);
+        return;
     }
     let mut fallback = smallvec::SmallVec::<[(ID3D12Fence, u64); 4]>::new();
     for e in p.pending.values_mut() {
