@@ -2056,19 +2056,28 @@ fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, ou
         LptMode::TopN(_) => {
             let mut chosen = [false; 128];
             let mut out_len = 0usize;
-            for _ in 0..limit.min(count) {
-                let mut best_j: Option<usize> = None;
-                let mut best_w = 0u32;
-                for j in 0..count {
-                    if !chosen[j] && tasks[j].1 > best_w {
-                        best_w = tasks[j].1;
-                        best_j = Some(j);
+            let mut eligible = [0usize; 128];
+            let mut n = 0;
+            if limit != 0 {
+                for (j, task) in tasks.iter().enumerate() {
+                    if task.1 != 0 {
+                        eligible[n] = j;
+                        n += 1;
                     }
                 }
-                let Some(bj) = best_j else { break };
-                chosen[bj] = true;
-                out[out_len] = tasks[bj].0;
-                out_len += 1;
+            }
+            let take = n.min(limit);
+            let order = |a: &usize, b: &usize| tasks[*b].1.cmp(&tasks[*a].1).then_with(|| a.cmp(b));
+            if take != 0 {
+                if take < n {
+                    eligible[..n].select_nth_unstable_by(take, order);
+                }
+                eligible[..take].sort_unstable_by(order);
+                for &j in &eligible[..take] {
+                    chosen[j] = true;
+                    out[out_len] = tasks[j].0;
+                    out_len += 1;
+                }
             }
             let initial = out_len;
             for j in 0..count {
