@@ -1978,7 +1978,7 @@ fn claim_ranked(
 ) -> Option<Arc<Recording>> {
     let mut best: Option<(usize, usize)> = None;
     for (index, rec) in ready.iter().enumerate() {
-        if !rec.done() && let Some(&rank) = ranks.get(&Arc::as_ptr(rec)) {
+        if let Some(&rank) = ranks.get(&Arc::as_ptr(rec)) && !rec.done() {
             if best.is_none_or(|(_, current)| rank < current) {
                 best = Some((index, rank));
                 if rank == 0 { break; }
