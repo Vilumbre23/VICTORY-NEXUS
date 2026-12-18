@@ -2030,7 +2030,11 @@ const HITCH_BEFORE_STEPS: usize = 11;
 const HITCH_STEPS: usize = 12;
 const HITCH_UPLOAD: usize = 13;
 const HITCH_SETTLE: usize = 14;
-static HITCH_US: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+const HITCH_TEXTURE_SEND: usize = 15;
+const HITCH_COPY_SEND: usize = 16;
+const HITCH_CARD_BEFORE: usize = 17;
+const HITCH_CLOSE_LISTS: usize = 18;
+static HITCH_US: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -9445,24 +9449,52 @@ fn late_line(frames: f64) {
     }
 }
 
-/// Appends `range` to the slot for `key` in `out`, creating the slot via
-/// `make` on first sight and deduplicating identical ranges within it.
-fn push_declared_range<T>(
-    out: &mut Vec<(T, Vec<(usize, usize)>)>,
-    by_key: &mut FastMap<usize, usize>,
-    key: usize,
-    make: impl FnOnce() -> T,
-    range: (usize, usize),
-) {
-    if let Some(&idx) = by_key.get(&key) {
+type DeclaredRange = (usize, usize);
+
+/// Per-submission scratch. Small declarations use a short linear search.
+/// Once a shadow has many distinct ranges, index its exact ranges to avoid
+/// quadratic work on busy submissions. Overlapping ranges remain separate;
+/// the output keeps the first occurrence order of both shadows and ranges.
+#[derive(Default)]
+struct DeclaredRanges {
+    by_shadow: FastMap<usize, usize>,
+    indexed: FastSet<usize>,
+    seen: FastSet<(usize, DeclaredRange)>,
+}
+
+impl DeclaredRanges {
+    fn push<T>(
+        &mut self,
+        out: &mut Vec<(T, Vec<DeclaredRange>)>,
+        key: usize,
+        make: impl FnOnce() -> T,
+        range: DeclaredRange,
+    ) {
+        const INDEX_AT: usize = 16;
+        let idx = *self.by_shadow.entry(key).or_insert(out.len());
+        if idx == out.len() {
+            out.push((make(), vec![range]));
+            return;
+        }
+
         let ranges = &mut out[idx].1;
-        if !ranges.contains(&range) {
+        let new = if ranges.len() < INDEX_AT {
+            !ranges.contains(&range)
+        } else {
+            if self.indexed.insert(idx) {
+                self.seen.extend(ranges.iter().map(|&range| (idx, range)));
+            }
+            self.seen.insert((idx, range))
+        };
+        if new {
             ranges.push(range);
         }
-    } else {
-        let idx = out.len();
-        by_key.insert(key, idx);
-        out.push((make(), vec![range]));
+    }
+
+    fn clear(&mut self) {
+        self.by_shadow.reuse();
+        self.indexed.reuse();
+        self.seen.reuse();
     }
 }
 
@@ -9470,11 +9502,13 @@ fn push_declared_range<T>(
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList], writes: &[(usize, usize)]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
-    let mut by_shadow: FastMap<usize, usize> = FastMap::default();
+    thread_local! {
+        static DECLARED_RANGES: std::cell::Cell<DeclaredRanges> = std::cell::Cell::new(DeclaredRanges::default());
+    }
+    let mut ranges = DECLARED_RANGES.take();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        push_declared_range(
+        ranges.push(
             &mut back,
-            &mut by_shadow,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
@@ -9498,6 +9532,8 @@ fn declared_writes(runs: &[&HostList], writes: &[(usize, usize)]) -> Vec<Declare
             }
         }
     }
+    ranges.clear();
+    DECLARED_RANGES.set(ranges);
     back
 }
 
@@ -13529,6 +13565,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let upload_start = std::time::Instant::now();
+        let trace_upload = hitch_threshold_us() != 0;
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -13541,6 +13578,7 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        let texture_end = trace_upload.then(std::time::Instant::now);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -13619,6 +13657,7 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let card_start = trace_upload.then(std::time::Instant::now);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
@@ -13636,6 +13675,7 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        let close_start = trace_upload.then(std::time::Instant::now);
         // Steal from the back while the closer drains the front.
         for list in runs.iter().rev() {
             list.finish_pending_close();
@@ -13646,6 +13686,12 @@ impl Host {
         note_hitch_us(HITCH_BEFORE_STEPS, (steps_start - started).as_micros() as u64);
         note_hitch_us(HITCH_STEPS, (upload_start - steps_start).as_micros() as u64);
         note_hitch_us(HITCH_UPLOAD, (prepared - upload_start).as_micros() as u64);
+        if let (Some(texture_end), Some(card_start), Some(close_start)) = (texture_end, card_start, close_start) {
+            note_hitch_us(HITCH_TEXTURE_SEND, (texture_end - upload_start).as_micros() as u64);
+            note_hitch_us(HITCH_COPY_SEND, (card_start - texture_end).as_micros() as u64);
+            note_hitch_us(HITCH_CARD_BEFORE, (close_start - card_start).as_micros() as u64);
+            note_hitch_us(HITCH_CLOSE_LISTS, (prepared - close_start).as_micros() as u64);
+        }
         note_hitch_us(HITCH_SETTLE, settled.as_micros() as u64);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -17729,6 +17775,10 @@ impl Meter {
                     before_steps_ms = format_args!("{:.1}", h_us[HITCH_BEFORE_STEPS] as f64 / 1e3),
                     steps_ms = format_args!("{:.1}", h_us[HITCH_STEPS] as f64 / 1e3),
                     upload_ms = format_args!("{:.1}", h_us[HITCH_UPLOAD] as f64 / 1e3),
+                    texture_send_ms = format_args!("{:.1}", h_us[HITCH_TEXTURE_SEND] as f64 / 1e3),
+                    copy_send_ms = format_args!("{:.1}", h_us[HITCH_COPY_SEND] as f64 / 1e3),
+                    card_before_ms = format_args!("{:.1}", h_us[HITCH_CARD_BEFORE] as f64 / 1e3),
+                    close_lists_ms = format_args!("{:.1}", h_us[HITCH_CLOSE_LISTS] as f64 / 1e3),
                     settle_ms = format_args!("{:.1}", h_us[HITCH_SETTLE] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
@@ -21541,7 +21591,7 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
-    fn declared_writes_dedup_matches_linear_reference() {
+    fn nexus_declared_writes_dedup_matches_linear_reference() {
         let fixed = [
             (0x100usize, (0usize, 64usize)),
             (0x200, (128, 256)),
@@ -21553,10 +21603,10 @@ mod lazy_touch_and_submit_tests {
             (0x100, (256, 512)),
         ];
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        let mut by_key: FastMap<usize, usize> = FastMap::default();
+        let mut ranges = DeclaredRanges::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, key, || key, range);
+            ranges.push(&mut fast, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
@@ -21569,16 +21619,19 @@ mod lazy_touch_and_submit_tests {
             seed as usize
         };
         let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
+        ranges.clear();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for _ in 0..300 {
-            let key = 0x1000 + (next() % 17) * 8;
-            let addr = (next() % 12) * 64;
-            let len = ((next() % 4) + 1) * 64;
+        // Enough distinct, overlapping and duplicated ranges per shadow to
+        // exercise the indexed path. Reuse the same scratch as above.
+        for _ in 0..6000 {
+            let key = 0x1000 + (next() % 5) * 8;
+            let addr = (next() % 48) * 64;
+            let len = ((next() % 5) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, key, || key, range);
+            ranges.push(&mut fast_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
+        assert_eq!(ranges.indexed.len(), 5);
         assert_eq!(fast_fuzz, linear_fuzz);
     }
 

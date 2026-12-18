@@ -582,14 +582,29 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut written = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if written > 0 && from <= ranges[written - 1].1 {
+            let last = &mut ranges[written - 1];
+            last.1 = last.1.max(to);
+        } else {
+            ranges[written] = (from, to);
+            written += 1;
         }
     }
-    out
+    ranges.truncate(written);
+    ranges
+}
+
+#[test]
+fn nexus_joined_card_ranges_reuses_storage_and_keeps_gaps() {
+    assert!(joined(Vec::new()).is_empty());
+    let ranges = vec![(110, 130), (8, 14), (1, 6), (104, 114), (106, 108), (6, 9), (90, 98), (8, 14)];
+    let allocation = ranges.as_ptr();
+    let ranges = joined(ranges);
+    assert_eq!(ranges, [(1, 14), (90, 98), (104, 130)]);
+    assert_eq!(ranges.as_ptr(), allocation);
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the

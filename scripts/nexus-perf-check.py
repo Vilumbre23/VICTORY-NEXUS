@@ -21,7 +21,12 @@ WINDOW = re.compile(r"([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) ms preparing:.*
 PACING = re.compile(r"times between presents over (\d+) frames: shortest [\d.]+ ms, median ([\d.]+), 95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+);")
 TOTAL = re.compile(r"\btotal interval (\d+) us\b")
 NUMBER = re.compile(r"\b(\w+)=([\d.]+)(?=\s|$)")
-PHASES = ("dt_ms", "prep_ms", "upload_ms", "thin_wait_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms", "copies_ms", "copyback_ms", "present_ms")
+PHASES = (
+    "dt_ms", "prep_ms", "before_steps_ms", "steps_ms", "upload_ms",
+    "texture_send_ms", "copy_send_ms", "card_before_ms", "close_lists_ms",
+    "thin_wait_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms",
+    "copies_ms", "copyback_ms", "present_ms",
+)
 
 
 def median(values):
@@ -200,6 +205,21 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(result["recorded_hitches"], 2)
         self.assertEqual(result["worst_hitches"][0]["dt_ms"], 1119.2)
         self.assertEqual(result["hitch_phase_medians_ms"]["thin_wait_ms"], 776.9)
+
+    def test_upload_breakdown_keeps_legacy_samples_without_inventing_zeros(self):
+        prefix = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        legacy = "dt_ms=71 draws=2000 upload_ms=8"
+        modern = (
+            "dt_ms=81 draws=3000 upload_ms=20 texture_send_ms=3 "
+            "copy_send_ms=10 card_before_ms=5 close_lists_ms=2"
+        )
+        phases = summarize([prefix + legacy, prefix + modern])["hitch_phase_medians_ms"]
+        self.assertEqual(phases["upload_ms"], 14)
+        self.assertEqual(
+            [phases[k] for k in ("texture_send_ms", "copy_send_ms", "card_before_ms", "close_lists_ms")],
+            [3, 10, 5, 2],
+        )
+        self.assertIsNone(summarize([prefix + legacy])["hitch_phase_medians_ms"]["copy_send_ms"])
 
     def test_invariants(self):
         prefix = "INFO larp_gpu::host::sendprep: must be zero: "
