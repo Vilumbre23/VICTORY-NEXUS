@@ -17,6 +17,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_ -]{1,32}$')][string]$PlayerName = 'NexusPlayer',
     [switch]$AskServerPassword,
     [switch]$TraceHitches,
+    [ValidateSet(0,4,6)][int]$StorageWorkers = 0,
     [switch]$GateRetry,
     [switch]$ReflexOff,
     [switch]$UltraQuality,
@@ -41,6 +42,9 @@ $ErrorActionPreference = 'Stop'
 # Offline VICE uses the same renderer optimizations as clean story mode.
 # Keep online and explicit baseline profiles isolated.
 $crowd = !$Baseline -and !$Online
+if ($StorageWorkers -ne 0 -and ($Online -or $WithVice)) {
+    throw 'StorageWorkers A/B is available only in clean Story mode.'
+}
 if ($crowd) {
     if (!$PSBoundParameters.ContainsKey('DeferredLists')) { $DeferredLists = '1' }
     if (!$PSBoundParameters.ContainsKey('ThinPriority')) { $ThinPriority = 'demand' }
@@ -163,6 +167,7 @@ $env:LARP_THIN_PRIORITY = $ThinPriority
 $env:LARP_THIN_THREADS = [string]$ThinWorkers
 $env:LARP_THIN_CORES = $ThinCores
 $env:LARP_SUBRENDER_WORKERS = [string]$RenderWorkers
+if ($StorageWorkers -ne 0) { $env:LARP_DSTORAGE_WORKERS = [string]$StorageWorkers }
 # Match VODKA 0.7.7's conservative lighting policy (reflection/mirror reports).
 # The original phases still run; only experimental work partitioning changes.
 $env:LARP_LIGHTING_SPLIT = if ($LightingSplits) { '1' } else { '0' }
@@ -433,7 +438,10 @@ if ($Action -eq 'Prepare') {
     }
     BackupStory 'PRE-PLAY'
     Set-Location $runtime
-    $env:LARP_LOG_FILE = "$root\logs\play-R4-$profileName-$stamp.log"
+    # Worker count does not affect shader/PSO identity: use the same
+    # prepared build and storage cache for both controlled route passes.
+    $runLabel = if ($StorageWorkers -eq 0) { $profileName } else { "$profileName-ds$StorageWorkers" }
+    $env:LARP_LOG_FILE = "$root\logs\play-R4-$runLabel-$stamp.log"
     if ($Online) {
         if ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
             (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi')) { throw 'Unexpected native loader beside core.' }
@@ -452,7 +460,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | TraceHitches=$TraceHitches"
+    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     # Backups and launcher initialization can consume memory after the first check.
     $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)

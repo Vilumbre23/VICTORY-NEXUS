@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab]
   workflow_dispatch:
 
 permissions:

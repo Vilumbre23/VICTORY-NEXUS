@@ -433,40 +433,61 @@ fn journal_clear_range(first: usize, last: usize) {
 #[allow(dead_code)]
 enum WwGuard {
     One(std::sync::MutexGuard<'static, ()>),
-    Many(Vec<std::sync::MutexGuard<'static, ()>>),
+    Many(smallvec::SmallVec<[std::sync::MutexGuard<'static, ()>; 8]>),
 }
 
-fn ww_shard_indices(start: usize, end: usize) -> Vec<usize> {
-    if start >= end {
-        return vec![(start >> WW_STRIPE_SHIFT) & (WW_SHARDS - 1)];
-    }
+/// Report only the stripes touched by this query, in numerical lock order.
+/// The wrapped stripe ring fits in one word; no vector or sort is needed.
+fn ww_shard_mask(start: usize, end: usize) -> u64 {
+    const { assert!(WW_SHARDS == u64::BITS as usize) };
     let first = start >> WW_STRIPE_SHIFT;
-    let last = (end - 1) >> WW_STRIPE_SHIFT;
-    if last - first + 1 >= WW_SHARDS {
-        return (0..WW_SHARDS).collect();
+    let last = if start < end { (end - 1) >> WW_STRIPE_SHIFT } else { first };
+    let count = last - first + 1;
+    if count >= WW_SHARDS {
+        u64::MAX
+    } else {
+        ((1u64 << count) - 1).rotate_left((first & (WW_SHARDS - 1)) as u32)
     }
-    let mut shards: Vec<usize> = (first..=last).map(|s| s & (WW_SHARDS - 1)).collect();
-    shards.sort_unstable();
-    shards.dedup();
-    shards
+}
+
+fn ww_mask_indices(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(index)
+    })
 }
 
 fn lock_write_watch(start: usize, end: usize) -> WwGuard {
-    if start >= end {
-        let shard = (start >> WW_STRIPE_SHIFT) & (WW_SHARDS - 1);
-        return WwGuard::One(WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()));
+    let mask = ww_shard_mask(start, end);
+    let lock = |index: usize| WRITE_WATCH_LOCKS[index].lock().unwrap_or_else(|e| e.into_inner());
+    if mask.is_power_of_two() {
+        WwGuard::One(lock(mask.trailing_zeros() as usize))
+    } else {
+        // Most cross-boundary queries still fit entirely on the stack.
+        WwGuard::Many(ww_mask_indices(mask).map(lock).collect())
     }
-    let first = start >> WW_STRIPE_SHIFT;
-    let last = (end - 1) >> WW_STRIPE_SHIFT;
-    if first == last {
-        let shard = first & (WW_SHARDS - 1);
-        return WwGuard::One(WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+#[test]
+fn nexus_writewatch_shard_bitmap_matches_sorted_lock_order() {
+    let stripe = 1usize << WW_STRIPE_SHIFT;
+    for first in 0..2 * WW_SHARDS {
+        for count in 1..=2 * WW_SHARDS {
+            let start = first * stripe + 1;
+            let end = (first + count) * stripe;
+            let mut expected: Vec<_> = (first..first + count).map(|i| i % WW_SHARDS).collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(ww_mask_indices(ww_shard_mask(start, end)).collect::<Vec<_>>(), expected);
+        }
+        let at = first * stripe;
+        assert_eq!(ww_mask_indices(ww_shard_mask(at, at)).collect::<Vec<_>>(), [first % WW_SHARDS]);
     }
-    let guards = ww_shard_indices(start, end)
-        .into_iter()
-        .map(|shard| WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()))
-        .collect();
-    WwGuard::Many(guards)
+    assert_eq!(ww_mask_indices(ww_shard_mask(usize::MAX, 0)).count(), 1);
 }
 
 struct Ahead {
