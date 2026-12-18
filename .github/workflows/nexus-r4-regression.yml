@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches, r5-10-hitch-audit]
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,9 @@ jobs:
               throw "PowerShell syntax errors in $file"
             }
           }
+      - name: Test hitch report parser
+        shell: pwsh
+        run: python scripts/nexus-perf-check.py --self-test
       - name: Verify pinned Rust toolchain
         shell: pwsh
         run: |

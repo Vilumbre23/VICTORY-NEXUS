@@ -8,6 +8,8 @@ percentiles. The draw threshold is a workload proxy, not a scene identifier.
 Compare the same route, graphics settings and warm-cache state.
 Modern pacing batches cover a different interval from throughput samples.
 They are presented separately; they cannot establish a workload-filtered p99.
+Hitches below the draw threshold are shown separately, not assumed to be
+menus or loading screens. Nested timing phases are not additive.
 The legacy aggregate drop metric is retained; individual counters are also
 reported so the producer-specific meaning can be checked separately.
 """
@@ -30,7 +32,9 @@ PHASES = (
     "dt_ms", "prep_ms", "before_steps_ms", "steps_ms", "upload_ms",
     "texture_send_ms", "copy_send_ms", "card_before_ms", "close_lists_ms",
     "thin_wait_ms", "thin_external_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms",
-    "copies_ms", "copyback_ms", "present_ms",
+    "copies_ms", "copyback_ms", "present_ms", "present_path_ms",
+    "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms", "dlssfg_ms",
+    "pre_prep_ms", "submit_lock_ms", "settle_ms", "reflex_ms", "frame_wait_ms",
 )
 
 
@@ -51,7 +55,7 @@ def numeric_fields(line):
 
 
 def summarize(lines, min_draws=1000):
-    windows, hitches, pacing = [], [], []
+    windows, hitches, low_draw_hitches, pacing = [], [], [], []
     pending = None
     pacing_batches, invalid_batches = [], 0
     invariant_samples = 0
@@ -96,8 +100,10 @@ def summarize(lines, min_draws=1000):
                 pending = None
             if "hitch: frame interval exceeded threshold" in line:
                 fields = numeric_fields(line)
-                if fields.get("draws", 0) >= min_draws and "dt_ms" in fields:
-                    hitches.append(fields)
+                draws = fields.get("draws")
+                if "dt_ms" in fields and draws is not None and draws.is_integer():
+                    bucket = hitches if draws >= min_draws else low_draw_hitches
+                    bucket.append(fields)
         if "larp_gpu::host::sendprep:" in line:
             fields = numeric_fields(line.replace(";", " "))
             observed = {k: v for k, v in fields.items() if k in ("order_violations", "sent_with_unsent_dependency") and v >= 0 and v.is_integer()}
@@ -136,6 +142,10 @@ def summarize(lines, min_draws=1000):
         "median_of_window_p95_ms": median([p[2] for p in pacing]),
         "max_paired_window_frame_ms": max((p[4] for p in pacing), default=None),
         "recorded_hitches": len(hitches),
+        "below_draw_threshold_hitches": {
+            "count": len(low_draw_hitches),
+            "worst": sorted(low_draw_hitches, key=lambda h: h["dt_ms"], reverse=True)[:5],
+        },
         "hitch_phase_medians_ms": {k: median([h[k] for h in hitches if k in h]) for k in PHASES},
         "worst_hitches": sorted(hitches, key=lambda h: h["dt_ms"], reverse=True)[:5],
         "sendprep_invariant_records": invariant_samples,
@@ -229,6 +239,29 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(result["recorded_hitches"], 2)
         self.assertEqual(result["worst_hitches"][0]["dt_ms"], 1119.2)
         self.assertEqual(result["hitch_phase_medians_ms"]["thin_wait_ms"], 776.9)
+
+    def test_low_draw_hitches_are_separate_and_missing_draws_are_not_zero(self):
+        p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        result = summarize([
+            p + "dt_ms=2000 draws=0", p + "dt_ms=160 draws=1000",
+            p + "dt_ms=15000", p + "dt_ms=4000 draws=1.5",
+        ])
+        self.assertEqual(result["recorded_hitches"], 1)
+        self.assertEqual(result["worst_hitches"][0]["dt_ms"], 160)
+        self.assertEqual(result["below_draw_threshold_hitches"], {
+            "count": 1, "worst": [{"dt_ms": 2000, "draws": 0}],
+        })
+
+    def test_present_path_phases_are_not_blended_with_dxgi_or_legacy(self):
+        p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        old = p + "dt_ms=140 draws=3000 present_ms=1"
+        new = (p + "dt_ms=1100 draws=3000 present_ms=3 present_path_ms=900 "
+               "presenter_lock_ms=4 swap_resize_ms=20 dlss_nr_ms=812")
+        self.assertIsNone(summarize([old])["hitch_phase_medians_ms"]["present_path_ms"])
+        phases = summarize([new, old])["hitch_phase_medians_ms"]
+        self.assertEqual([phases[k] for k in ("present_ms", "present_path_ms",
+                         "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms")],
+                         [2, 900, 4, 20, 812])
 
     def test_external_thin_wait_is_separate_from_submission_wait(self):
         p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "

@@ -2055,7 +2055,12 @@ const HITCH_COPY_SEND: usize = 16;
 const HITCH_CARD_BEFORE: usize = 17;
 const HITCH_CLOSE_LISTS: usize = 18;
 pub(crate) const HITCH_THIN_EXTERNAL: usize = 19;
-static HITCH_US: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+const HITCH_PRESENT_PATH: usize = 20;
+const HITCH_PRESENTER_LOCK: usize = 21;
+const HITCH_SWAP_RESIZE: usize = 22;
+const HITCH_DLSS_NR: usize = 23;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_DLSS_NR + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_DLSS_NR + 1];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -17804,6 +17809,10 @@ impl Meter {
                 tracing::warn!(
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
+                    present_path_ms = format_args!("{:.1}", h_us[HITCH_PRESENT_PATH] as f64 / 1e3),
+                    presenter_lock_ms = format_args!("{:.1}", h_us[HITCH_PRESENTER_LOCK] as f64 / 1e3),
+                    swap_resize_ms = format_args!("{:.1}", h_us[HITCH_SWAP_RESIZE] as f64 / 1e3),
+                    dlss_nr_ms = format_args!("{:.1}", h_us[HITCH_DLSS_NR] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
@@ -18243,6 +18252,15 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let timing = hitch_threshold_us() != 0;
+        let path_start = timing.then(std::time::Instant::now);
+        // Measure work performed by this call before the frame sample, not
+        // the entire inter-present interval. Nested phases are not additive.
+        let note_phase = |slot, start: Option<std::time::Instant>| {
+            if let Some(start) = start {
+                note_hitch_us(slot, start.elapsed().as_micros() as u64);
+            }
+        };
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -18281,7 +18299,9 @@ impl Host {
                 );
             }
         }
+        let lock_start = timing.then(std::time::Instant::now);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        note_phase(HITCH_PRESENTER_LOCK, lock_start);
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
@@ -18308,6 +18328,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            let resize_start = timing.then(std::time::Instant::now);
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
@@ -18345,6 +18366,7 @@ impl Host {
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    note_phase(HITCH_SWAP_RESIZE, resize_start);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -18354,7 +18376,9 @@ impl Host {
         }
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
+        let nr_start = timing.then(std::time::Instant::now);
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
+        note_phase(HITCH_DLSS_NR, nr_start);
         let shown = enhanced.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
@@ -18370,6 +18394,7 @@ impl Host {
         };
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            note_phase(HITCH_PRESENT_PATH, path_start);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -18548,6 +18573,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            note_phase(HITCH_PRESENT_PATH, path_start);
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
