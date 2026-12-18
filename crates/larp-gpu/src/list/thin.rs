@@ -1917,13 +1917,16 @@ fn promote_pending(
         rank_batch(pending, by_size);
     }
     // Provision the entire batch outside READY, including spills beyond eight.
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::with_capacity(pending.len());
+    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 16]>::with_capacity(pending.len());
     // Allocate and rank heavy batches before excluding every translator.
     // A recording that completes meanwhile cannot re-enter READY.
     let ranks = (pending.len() >= 4).then(|| pending_ranks(pending));
     let mut matched = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::new();
     if ranks.is_some() {
         matched.resize_with(pending.len(), || None);
+    }
+    if pending.is_empty() {
+        return (None, 0, ranks);
     }
     let mut ready = held(queue);
     if ready.queue.is_empty() {
