@@ -42,7 +42,9 @@ struct Pending {
     value: u64,
     // Hold queue references until paging completes; a recycled COM address
     // must not make a new queue look as if it has already waited.
-    waited: Vec<ID3D12CommandQueue>,
+    // Graphics and compute ordinarily fit inline. Additional queues spill
+    // without imposing a cap or losing the COM identity references.
+    waited: smallvec::SmallVec<[ID3D12CommandQueue; 2]>,
 }
 
 struct Paging {
@@ -107,7 +109,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     // Loading may enqueue thousands of textures before the next submission.
     // Reap completed paging work here too, instead of retaining all those
     // resources and allocating a fence for every enqueue.
-    let mut retired = Vec::new();
+    let mut retired = smallvec::SmallVec::new();
     let free = {
         let mut p = paging();
         // Scan periodically rather than polling the whole in-flight set
@@ -162,7 +164,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         _resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: smallvec::SmallVec::new(),
     });
     debug_assert!(previous.is_none(), "new texture enqueued twice");
     PENDING.store(p.pending.len() as u64, Ordering::Release);
@@ -174,7 +176,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<Pending>) -> bool {
+fn prune(p: &mut Paging, retired: &mut smallvec::SmallVec<[Pending; 4]>) -> bool {
     let Paging { free, pending } = p;
     let mut removed = false;
     for (_, done) in pending.extract_if(|_, e| {
@@ -213,14 +215,14 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut retired = smallvec::SmallVec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
     if !prune(&mut p, &mut retired) {
         drop(p);
         crate::host::fail(format_args!("device removed before texture residency gate"));
     }
-    let mut fallback = Vec::new();
+    let mut fallback = smallvec::SmallVec::<[(ID3D12Fence, u64); 4]>::new();
     for e in p.pending.values_mut() {
         if e.waited.iter().any(|q| q.as_raw() as usize == key) {
             continue;
