@@ -22,7 +22,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Check PowerShell syntax
@@ -54,7 +54,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path ci-logs -Force | Out-Null
           $ErrorActionPreference = 'Continue'
-          cargo test --release --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1 nexus_ host::sendprep:: list::thin:: ownedslab:: owned_borrows_survive raw_srv_writes_visible table_const_raw_srv_reuses alias_source_changes_are_local 2>&1 | Tee-Object -FilePath ci-logs/gpu.txt
+          cargo test --release --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1 nexus_ host::sendprep:: list::thin:: ownedslab:: shader_cache::tests:: owned_borrows_survive raw_srv_writes_visible table_const_raw_srv_reuses alias_source_changes_are_local 2>&1 | Tee-Object -FilePath ci-logs/gpu.txt
           $code = $LASTEXITCODE
           exit $code
       - name: Compile and test HLE regressions
@@ -65,6 +65,26 @@ jobs:
           cargo test --release --locked -p larp-hle --lib --target x86_64-pc-windows-msvc -- --test-threads=1 nexus_ grouped_destination_scans destination_groups_only racing_decodes_publish 2>&1 | Tee-Object -FilePath ci-logs/hle.txt
           $code = $LASTEXITCODE
           exit $code
+      - name: Retain diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nexus-r4-regression-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+  profiles-and-cache:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Check VSH5, shader profiles and pipeline compatibility
         shell: pwsh
         run: |
@@ -72,25 +92,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  runtime:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Build Windows x64 runtime
         shell: pwsh
         run: |
-          $env:VODKA_BUILD_ID = $env:GITHUB_SHA
+          $env:VODKA_BUILD_ID = $env:GITHUB_SHA.Substring(0,12) + '-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
           cargo build --release --locked -p larp --bin vodka --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Retain diagnostic logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nexus-r4-regression-logs
-          path: ci-logs/
-          if-no-files-found: ignore
-          retention-days: 7
+          $exe = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          if (![Text.Encoding]::Latin1.GetString($bytes).Contains("VODKA-BUILD-ID:$env:VODKA_BUILD_ID;")) {
+            throw 'The runtime does not carry the expected build identity.'
+          }
+          Get-FileHash $exe
   launcher:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -108,3 +138,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test native launcher and settings profiles
+        working-directory: launcher/src-tauri
+        shell: pwsh
+        run: cargo test --locked

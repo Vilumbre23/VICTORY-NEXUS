@@ -5644,13 +5644,28 @@ fn scatter_alias_barrier(dst: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-fn wait_for_scatter(waited: &AtomicU64, value: u64, completed: impl FnOnce() -> u64, wait: impl FnOnce(u64)) {
+/// Under the submission lock. A removed graphics device cannot establish
+/// visibility for a copy, even when the reported value exceeds every signal.
+fn wait_for_scatter(waited: &AtomicU64, value: u64, completed: impl FnOnce() -> u64, wait: impl FnOnce(u64)) -> bool {
     if value > waited.load(Ordering::Relaxed) {
-        if completed() < value {
+        let Some(done) = valid_fence_value(completed()) else { return false };
+        if done < value {
             wait(value);
         }
         waited.store(value, Ordering::Relaxed);
     }
+    true
+}
+
+#[test]
+fn nexus_heap_scatter_rejects_removal_without_advancing_copy_dependency() {
+    let waited = AtomicU64::new(4);
+    assert!(!wait_for_scatter(&waited, 6, || u64::MAX, |_| panic!("wait after removal")));
+    assert_eq!(waited.load(Ordering::Relaxed), 4);
+    let mut waits = Vec::new();
+    assert!(wait_for_scatter(&waited, 6, || 5, |v| waits.push(v)));
+    assert!(wait_for_scatter(&waited, 6, || unreachable!(), |_| unreachable!()));
+    assert_eq!(waits, [6]);
 }
 
 #[test]
@@ -5714,7 +5729,7 @@ impl HeapScatter {
     /// when the earlier one went to graphics and this one uses the copy queue.
     fn before_heap_copy(&self, host: &Host) {
         let fence = &host.fences[crate::queues::GRAPHICS];
-        wait_for_scatter(
+        if !wait_for_scatter(
             &self.waited,
             self.sent_graphics_fence.load(Ordering::Acquire),
             // SAFETY: plain query of a live host fence.
@@ -5725,7 +5740,9 @@ impl HeapScatter {
                     fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
                 }
             },
-        );
+        ) {
+            fail(format_args!("device removed while ordering heap scatter before a copy"));
+        }
     }
 
     fn acquire(&self, host: &Host, number: u64, need_bytes: u64) -> Option<(u64, *mut u8)> {
@@ -8549,6 +8566,7 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
+#[cfg(test)]
 fn touches_other(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
@@ -13837,13 +13855,22 @@ impl Host {
                             cardwait::wait(self.event, "a synchronous submission", on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
-                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                                on_slow();
-                                wait_long(self.event, "a host submission");
-                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                            }
+                            let timeout = 5000;
                             #[cfg(not(feature = "diagnostics"))]
-                            WaitForSingleObject(self.event, INFINITE);
+                            let timeout = INFINITE;
+                            let result = WaitForSingleObject(self.event, timeout);
+                            if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                                #[cfg(feature = "diagnostics")]
+                                if result == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                    on_slow();
+                                    wait_long(self.event, "a host submission");
+                                    tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                                } else {
+                                    fail(format_args!("synchronous submission wait failed ({:#x})", result.0));
+                                }
+                                #[cfg(not(feature = "diagnostics"))]
+                                fail(format_args!("synchronous submission wait failed ({:#x})", result.0));
+                            }
                         }
                         stood(started);
                         working(true);
@@ -18248,7 +18275,6 @@ impl Host {
         let photo = crate::capture::photo::claim_pending();
         let diagnostic_capture = crate::capture::wanted(frame);
         let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && {

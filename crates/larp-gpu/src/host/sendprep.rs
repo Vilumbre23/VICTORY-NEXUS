@@ -56,7 +56,8 @@ fn split_max_inflight() -> u64 {
 // snapshot of the last signal. Avoid a fence query when the gate is off
 // or even an entirely outstanding queue would be shallow.
 fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
-    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
+    max_inflight == 0 || sent < max_inflight
+        || super::valid_fence_value(completed()).is_some_and(|done| sent.saturating_sub(done) < max_inflight)
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -936,7 +937,7 @@ mod tests {
         let lists = [512, 512].map(|weight| Summary { weight, ..Summary::default() });
         for done in [9, 10] {
             assert!(should_split(10, 2, || done));
-            assert_eq!(cut_bounds_with(&lists, 2, 512, || false), Cuts::Split(vec![0, 1, 2]));
+            assert_eq!(cut_bounds_with(&lists, 2, 512, || false), Cuts::Split(smallvec::smallvec![0, 1, 2]));
         }
     }
 
@@ -944,7 +945,9 @@ mod tests {
     fn adaptive_gate_handles_legacy_mode_and_racing_completion() {
         assert!(should_split(u64::MAX, 0, || unreachable!()));
         assert!(should_split(1, 2, || unreachable!()));
-        assert!(should_split(2, 2, || u64::MAX));
+        assert!(should_split(2, 2, || 3));
+        // Device removal is not a shallow queue. Let the ordinary submit path report it.
+        assert!(!should_split(2, 2, || u64::MAX));
         assert!(!should_split(u64::MAX, u64::MAX, || 0));
     }
 
