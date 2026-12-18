@@ -1928,8 +1928,8 @@ fn promote_pending(
     }
     if ready.queue.len() >= 16 && let Some(ranks) = ranks.as_ref() {
         ready.queue.retain(|rec| {
-            if !rec.done() && let Some(&i) = ranks.get(&Arc::as_ptr(rec))
-                && matched[i].is_none()
+            if let Some(&i) = ranks.get(&Arc::as_ptr(rec))
+                && matched[i].is_none() && !rec.done()
             {
                 matched[i] = Some(rec.clone());
                 false
