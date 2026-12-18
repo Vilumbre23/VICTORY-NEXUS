@@ -3030,10 +3030,10 @@ fn table_constants(
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
-        && crate::host::flights_write(address as usize, address as usize + size as usize)
+        && let Some(owner) = crate::host::flight_owner(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)?
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && owner.matches(shadow)
         && let Some(at) = on_card(shadow, 0)
     {
         return Ok(Some(at));
@@ -7057,9 +7057,8 @@ impl State {
                     let on_card = crate::shadow::find(address, len).filter(|s| {
                         let (a, end) = (address as usize, (address + len) as usize);
                         (crate::host::late()
-                            && crate::host::flights_write(a, end)
                             && !s.writes_stay()
-                            && crate::host::flights_write_only(s, a, end))
+                            && crate::host::flight_owner(a, end).is_some_and(|owner| owner.matches(s)))
                             || ((crate::regions::owned(a, size as usize) || crate::pieces::holds(address, len))
                                 && s.owned())
                     });

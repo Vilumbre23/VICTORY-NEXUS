@@ -279,7 +279,7 @@ if ($Action -eq 'Prepare') {
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc')
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc')
                 } else {
-                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','--','--test-threads=1','nexus_','host::sendprep::','list::thin::','singleton_queries_match','repeated_list_waits','gathered_steps_match','descriptor::stage::')
+                    Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-gpu','--lib','--target','x86_64-pc-windows-msvc','--','--test-threads=1','nexus_','host::sendprep::','list::thin::','singleton_queries_match','repeated_list_waits','gathered_steps_match','descriptor::stage::','seqlock_','sharded_','merge_in_seq_','outside_stack_first','staging_taken_decremented','queued_mirror_concurrent','scan_uses_metadata_and_load_validates_payload')
                     Invoke-Native 'cargo' @('test','--release','--locked','-p','larp-hle','--lib','--target','x86_64-pc-windows-msvc','nexus_suspend_grace_is_bounded')
                 }
             } finally {

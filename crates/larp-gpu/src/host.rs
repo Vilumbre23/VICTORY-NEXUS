@@ -6224,7 +6224,7 @@ impl ReadSettle {
             for step in &list.deferred().copies {
                 if before.is_none()
                     && let Some(item) = CardStep::of(0, 0, step)
-                    && blocked_by(&written, &by_copy, &[item], false).is_some()
+                    && blocked_by(&written, &by_copy, &[item]).is_some()
                 {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
@@ -6262,9 +6262,11 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 /// `by_copy`) as they were last changed, written under the line's lock
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
 /// and do not wait for the line or for each other.
+type OwnerCache = OnceLock<(Vec<(usize, usize, usize)>, Vec<usize>)>;
+
 #[allow(clippy::type_complexity)]
-static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
+static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>, OwnerCache)> =
+    std::sync::RwLock::new((Vec::new(), Vec::new(), OnceLock::new()));
 
 /// Lock-free seqlock bounding box over `IN_AIR` (`[min, max)` covering every
 /// range in `written` and `by_copy`; `min >= max` when empty). Recording
@@ -6316,9 +6318,12 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    let retired = now.2.take();
     IN_AIR_MIN.store(min, Ordering::Relaxed);
     IN_AIR_MAX.store(max, Ordering::Relaxed);
     IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+    drop(now);
+    drop(retired);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
@@ -6330,20 +6335,34 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
-/// Whether what flights in the air may write of title memory `[from, to)`
-/// is all written through the host copy `copy` (its shaders write that
-/// copy's buffer; a texture read-back, or another copy over the same bytes,
-/// lands in title memory only, so `copy`'s card side would not hold it).
-pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
-    if in_air_disjoint(from, to) {
-        return true;
+/// Evidence for one constant-buffer forwarding decision. Never hold
+/// IN_AIR while looking up a shadow: the lookup may itself wait for work.
+pub(crate) struct FlightOwner {
+    owner: usize,
+    sequence: u64,
+}
+
+impl FlightOwner {
+    pub(crate) fn matches(&self, copy: &crate::shadow::Shadow) -> bool {
+        self.owner == copy as *const crate::shadow::Shadow as usize
+            && self.sequence == IN_AIR_SEQ.load(Ordering::Acquire)
     }
-    let owner = copy as *const crate::shadow::Shadow as usize;
+}
+
+/// A single published snapshot must establish both overlap and exclusive
+/// ownership. Readbacks (zero), mixed aliases and missing owners use the
+/// regular fill path. Revalidate the sequence after resolving the shadow.
+pub(crate) fn flight_owner(from: usize, to: usize) -> Option<FlightOwner> {
+    if from >= to || in_air_disjoint(from, to) {
+        return None;
+    }
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    if !touches(&now.0, from, to) {
+        return None;
+    }
+    let index = CopyRangeIndex::cached(&now.1, &now.2);
+    let owner = index.single_owner(from, to)?;
+    (owner != 0).then(|| FlightOwner { owner, sequence: IN_AIR_SEQ.load(Ordering::Relaxed) })
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -6607,6 +6626,7 @@ struct SubmitCopies {
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
     gpu_writes: FastMap<usize, smallvec::SmallVec<[(usize, usize, usize); 2]>>,
     write_version: Option<u64>,
+    owner_cache: OwnerCache,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     spans: Vec<RefreshSpan>,
@@ -6667,7 +6687,7 @@ impl SubmitCopies {
         if self.written.capacity() > KEEP_BYTES / std::mem::size_of::<(usize, usize)>()
             || self.by_copy.capacity() > KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>()
         {
-            self.write_version = None;
+            self.forget_ranges();
             self.written.reuse();
             self.by_copy.reuse();
         } else if self.write_version.is_none() {
@@ -6689,6 +6709,7 @@ impl SubmitCopies {
         }
         self.written.clear();
         self.by_copy.clear();
+        let _ = self.owner_cache.take();
         self.written.extend_from_slice(written);
         self.by_copy.extend_from_slice(owners);
         self.write_version = Some(version);
@@ -6696,6 +6717,7 @@ impl SubmitCopies {
 
     fn forget_ranges(&mut self) {
         self.write_version = None;
+        let _ = self.owner_cache.take();
         self.written.clear();
         self.by_copy.clear();
     }
@@ -6759,12 +6781,22 @@ struct CopyRangeIndex<'a> {
     ranges: &'a [(usize, usize, usize)],
     // Construct only when an actual overlapping refresh or copy asks for
     // ownership. Submissions with no such queries need no sorting or allocation.
-    sorted: std::cell::OnceCell<(Vec<(usize, usize, usize)>, Vec<usize>)>,
+    sorted: std::borrow::Cow<'a, OwnerCache>,
 }
 
 impl<'a> CopyRangeIndex<'a> {
     fn new(ranges: &'a [(usize, usize, usize)]) -> Self {
-        Self { ranges, sorted: std::cell::OnceCell::new() }
+        Self { ranges, sorted: std::borrow::Cow::Owned(OnceLock::new()) }
+    }
+
+    fn cached(ranges: &'a [(usize, usize, usize)], cache: &'a OwnerCache) -> Self {
+        Self { ranges, sorted: std::borrow::Cow::Borrowed(cache) }
+    }
+
+    fn single_owner(&self, from: usize, to: usize) -> Option<usize> {
+        let mut owners = self.overlaps(from, to).map(|&(owner, _, _)| owner);
+        let first = owners.next()?;
+        owners.all(|o| o == first).then_some(first)
     }
 
     fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, usize)> {
@@ -6823,12 +6855,8 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let range_index = CopyRangeIndex::new(by_copy);
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = range_index.overlaps(from, to).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
+    let range_index = CopyRangeIndex::cached(by_copy, &copies.owner_cache);
+    let one_owner = |from: usize, to: usize| range_index.single_owner(from, to);
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
@@ -7217,12 +7245,18 @@ fn blocked_by_steps(
     items: &[CardStep],
     planned: &FastMap<usize, Planned>,
 ) -> Option<(usize, Option<usize>)> {
+    blocked_by_index(written, &CopyRangeIndex::new(by_copy), items, planned)
+}
+
+fn blocked_by_index(
+    written: &[(usize, usize)],
+    owners: &CopyRangeIndex<'_>,
+    items: &[CardStep],
+    planned: &FastMap<usize, Planned>,
+) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
         return None;
     }
-    // Keep one lazy ownership index for this snapshot. The relay may
-    // publish a different snapshot on the next predicate invocation.
-    let owners = CopyRangeIndex::new(by_copy);
     let mut read = None;
     for t in items {
         if t.kind == CardKind::Run {
@@ -7250,18 +7284,21 @@ fn blocked_by(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     items: &[CardStep],
-    count: bool,
 ) -> Option<usize> {
-    let (why, stat) = PLANNED.with(|p| blocked_by_steps(written, by_copy, items, &p.borrow()))?;
-    if count && let Some(slot) = stat {
-        LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
-    }
-    Some(why)
+    PLANNED.with(|p| blocked_by_steps(written, by_copy, items, &p.borrow())).map(|(why, _)| why)
 }
 
 fn late_blocked(copies: &SubmitCopies) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    blocked_by(&copies.written, &copies.by_copy, &copies.items, true)
+    if copies.written.is_empty() || copies.items.is_empty() {
+        return None;
+    }
+    let owners = CopyRangeIndex::cached(&copies.by_copy, &copies.owner_cache);
+    let (why, stat) = PLANNED.with(|p| blocked_by_index(&copies.written, &owners, &copies.items, &p.borrow()))?;
+    if let Some(slot) = stat {
+        LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(why)
 }
 
 /// Pending writes can land between planning and the write-watch asking.
@@ -11703,7 +11740,7 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, &copies.items, false).is_none());
+                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, &copies.items).is_none());
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -11892,7 +11929,7 @@ impl Host {
                 let settling = std::time::Instant::now();
                 {
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, &copies.items, false).is_none());
+                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, &copies.items).is_none());
                 }
                 let waited = settling.elapsed();
                 CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -19377,6 +19414,23 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn nexus_owner_index_is_shared_only_within_one_version() {
+        let mut c = SubmitCopies::default();
+        let mut ranges: Vec<_> = (0..64).map(|i| (i + 1, i * 4, i * 4 + 4)).collect();
+        c.refresh_ranges(1, &[(0, 256)], &ranges);
+        assert_eq!(CopyRangeIndex::cached(&c.by_copy, &c.owner_cache).single_owner(8, 12), Some(3));
+        c.reset();
+        c.refresh_ranges(1, &[(0, 256)], &ranges);
+        assert!(c.owner_cache.get().is_some());
+        ranges[2].0 = 99;
+        c.refresh_ranges(2, &[(0, 256)], &ranges);
+        assert!(c.owner_cache.get().is_none());
+        assert_eq!(CopyRangeIndex::cached(&c.by_copy, &c.owner_cache).single_owner(8, 12), Some(99));
+        c.forget_ranges();
+        assert!(c.owner_cache.get().is_none());
+    }
+
+    #[test]
     fn nexus_ranges_survive_reuse_but_not_landing_or_sync() {
         let mut c = SubmitCopies::default();
         c.refresh_ranges(1, &[(1, 8)], &[(10, 1, 8)]);
@@ -19692,11 +19746,32 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod in_air_seqlock_tests {
-    use super::{flights_write, in_air_changed, in_air_disjoint};
+    use super::{flight_owner, flights_write, in_air_changed, in_air_disjoint, IN_AIR_SEQ, Ordering};
     use std::sync::Mutex;
 
     /// Serializes tests that mutate the global `IN_AIR` state.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn nexus_forwarding_requires_one_live_nonzero_owner() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranges: Vec<_> = (1..=64).map(|i| (i, i * 16, i * 16 + 16)).collect();
+        in_air_changed(&[(16, 1040)], &ranges);
+        let first = flight_owner(32, 48).expect("single owner");
+        assert_eq!(first.owner, 2);
+        assert!(flight_owner(47, 49).is_none());
+        assert!(flight_owner(1040, 1041).is_none());
+        assert!(flight_owner(32, 32).is_none());
+        ranges.push((0, 42, 46));
+        in_air_changed(&[(16, 1040)], &ranges);
+        assert_ne!(first.sequence, IN_AIR_SEQ.load(Ordering::Acquire));
+        assert!(flight_owner(40, 44).is_none());
+        assert_eq!(flight_owner(32, 42).unwrap().owner, 2);
+        in_air_changed(&[(16, 20)], &[(0, 16, 20)]);
+        assert!(flight_owner(16, 20).is_none());
+        in_air_changed(&[], &[]);
+        assert!(flight_owner(16, 20).is_none());
+    }
 
     #[test]
     fn seqlock_bounds_match_written_ranges_and_clear_to_disjoint() {

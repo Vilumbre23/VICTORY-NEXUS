@@ -572,20 +572,47 @@ fn read(name: &str) -> Found {
 /// The offline preparation hint needs a valid payload, not just a filename.
 /// Never use this as a substitute for driver validation when loading a PSO.
 pub(super) fn valid_payload(name: &str) -> bool {
-    // Check the file in place without building a second, resident PSO.
-    use std::io::Read;
     let Some(dir) = entries() else { return false };
     let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
-    let mut header = [0u8; HEADER];
-    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+    // Reuse one buffer per offline worker. A small entry needs only one
+    // data read instead of a separate header read, payload and EOF probe.
+    thread_local! {
+        static CHECK: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64 * 1024]);
+    }
+    CHECK.with(|buf| validate_record(&mut file, &mut buf.borrow_mut(), |f| {
+        f.metadata().map(|m| m.len())
+    }))
+}
+
+fn validate_record<R: std::io::Read>(
+    file: &mut R,
+    buf: &mut [u8],
+    file_size: impl FnOnce(&R) -> std::io::Result<u64>,
+) -> bool {
+    if buf.len() < HEADER { return false; }
+    let mut n = loop {
+        match file.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    };
+    if n < HEADER {
+        if file.read_exact(&mut buf[n..HEADER]).is_err() { return false; }
+        n = HEADER;
+    }
+    if &buf[..8] != TAG { return false; }
+    let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    if len == 0 || file_size(file).ok().and_then(|s| s.checked_sub(HEADER as u64)) != Some(len) {
         return false;
     }
-    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
-        return false;
+    if (n - HEADER) as u64 == len {
+        return validated_payload(&buf[..n]).is_some();
     }
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
+    hash.update(&buf[HEADER..n]);
+    hash.update_reader(file).is_ok() && hash.count() == len && buf[16..HEADER] == hash.finalize().as_bytes()[..16]
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -1377,6 +1404,30 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_offline_validation_matches_resident_reader_at_chunk_boundaries() {
+        for n in [1, 31, 32, 33, 65503, 65504, 65505, 131072] {
+            let payload = vec![0x5au8; n];
+            let mut bytes = header(&payload).to_vec();
+            bytes.extend_from_slice(&payload);
+            for capacity in [HEADER, HEADER + 32, 65536] {
+                let mut buf = vec![0u8; capacity];
+                let check = |src: &[u8], buf: &mut [u8]| {
+                    let mut stream = std::io::Cursor::new(src);
+                    validate_record(&mut stream, buf, |_| Ok(src.len() as u64))
+                };
+                assert!(check(&bytes, &mut buf));
+                assert!(!check(&bytes[..bytes.len() - 1], &mut buf));
+                bytes[HEADER] ^= 1;
+                assert!(!check(&bytes, &mut buf));
+                bytes[HEADER] ^= 1;
+                bytes.push(0);
+                assert!(!check(&bytes, &mut buf));
+                bytes.pop();
+            }
+        }
+    }
 
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {

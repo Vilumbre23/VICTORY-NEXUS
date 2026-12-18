@@ -1308,6 +1308,10 @@ struct Shard {
 /// Lives behind its own mutex so coalescing, gap bridging, and upload-staging
 /// bursts run completely outside `FEED` and all 8 `Shard` locks.
 struct SubmitCoalescer {
+    // Alternate empty storage with each producer at the generation boundary.
+    // Only the submitter touches detached batches after the swap.
+    large_batches: [Vec<Queued>; SHARDS_MADE],
+    small_batches: [Vec<ShardedSmallWrite>; SHARDS_MADE],
     staging: Staging,
     writes: Vec<ShardedSmallWrite>,
     overlap_writes: Vec<ShardedSmallWrite>,
@@ -1322,6 +1326,8 @@ struct SubmitCoalescer {
 }
 
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
+    large_batches: [const { Vec::new() }; SHARDS_MADE],
+    small_batches: [const { Vec::new() }; SHARDS_MADE],
     staging: Staging::new("upload memory of the fed graphics heap (coalesced)", uploads_made),
     writes: Vec::new(),
     overlap_writes: Vec::new(),
@@ -1785,7 +1791,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         cards_own_mine(|own| {
             let own = own?;
             let i = own.partition_point(|&(_, b)| b <= from);
-            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<Vec<_>>())
+            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<smallvec::SmallVec<[_; 4]>>())
         })
     } else {
         None
@@ -1894,12 +1900,25 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
 }
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
-/// `number` with all shards held briefly and released immediately; large writes
-/// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
-/// into `sc` to be coalesced completely outside the shard locks.
-/// Returns `(generation, small_min_at, small_max_end, needs_sort)`.
-/// The caller sorts after releasing the feed lock, before issuing copies.
-fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64, bool) {
+/// Move batches in shard order after releasing the producers and FEED.
+/// Reserve once for all sources. Keep burst-sized storage out of the next swap.
+fn append_batches<T>(into: &mut Vec<T>, batches: &mut [Vec<T>], keep: usize) {
+    let extra: usize = batches.iter().map(Vec::len).sum();
+    if extra == 0 { return; }
+    into.reserve(extra);
+    for batch in batches {
+        if !batch.is_empty() {
+            into.append(batch);
+            if batch.capacity() > keep {
+                *batch = Vec::new();
+            }
+        }
+    }
+}
+
+/// Take one generation with every shard locked. Assign staging leases
+/// here, but defer allocation, concatenation and sorting until after unlock.
+fn take_all(number: u64, has_feed: bool, sc: &mut SubmitCoalescer) -> (usize, u64, u64, bool) {
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
@@ -1907,7 +1926,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
     sc.writes.clear();
     let mut small_min = u64::MAX;
     let mut small_max = 0u64;
-    let mut sources = usize::from(!feed_queued.is_empty());
+    let mut sources = usize::from(has_feed);
     let generation = {
         let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; MAX_SHARDS] =
             [const { None }; MAX_SHARDS];
@@ -1915,14 +1934,6 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let generation = next_generation();
-        let extra: usize = held[..shards.len()]
-            .iter()
-            .flatten()
-            .map(|s| s.queued.len())
-            .sum();
-        if extra != 0 {
-            feed_queued.reserve(extra);
-        }
         for (idx, slot) in held[..shards.len()].iter_mut().enumerate() {
             let Some(guard) = slot.as_mut() else {
                 continue;
@@ -1938,16 +1949,15 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             } = &mut **guard;
             if !queued.is_empty() {
                 take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, pieces| staging.taken_many(arena, number, pieces));
-                feed_queued.extend(queued.drain(..));
-                if queued.capacity() > 4096 {
-                    queued.shrink_to(4096);
-                }
+                debug_assert!(sc.large_batches[idx].is_empty());
+                std::mem::swap(queued, &mut sc.large_batches[idx]);
                 sources += 1;
             }
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                debug_assert!(sc.small_batches[idx].is_empty());
+                std::mem::swap(pending_small, &mut sc.small_batches[idx]);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -2538,33 +2548,45 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
-    let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
-    own.sort_unstable();
-    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
-    for (a, b) in own {
-        match joined.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => joined.push((a, b)),
-        }
-    }
+    let joined = canonical_card_ranges(ranges);
     {
-        // Told at every frame flip, mostly unchanged: avoid taking the write
-        // lock and `FEED` mutex when the canonicalized ranges match.
         let shared = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref() == Some(&joined) {
+        if shared.as_deref().is_some_and(|old| old.as_slice() == joined.as_slice()) {
             return;
         }
     }
-    {
-        let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref() == Some(&joined) {
-            return;
-        }
-        *shared = Some(Arc::new(joined.clone()));
-        CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+    // Serialize the feed's gap barriers with the published copy. Do not
+    // hold the read lock while acquiring FEED.
+    let mut guard = feed();
+    let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+    if shared.as_deref().is_some_and(|old| old.as_slice() == joined.as_slice()) {
+        return;
     }
-    CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
-    feed().cards_own = joined;
+    guard.cards_own.clear();
+    guard.cards_own.extend_from_slice(&joined);
+    let any = !joined.is_empty();
+    *shared = Some(Arc::new(joined.into_vec()));
+    CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+    CARDS_OWN_ANY.store(any, Ordering::Release);
+}
+
+fn canonical_card_ranges(ranges: &[(usize, usize)]) -> smallvec::SmallVec<[(usize, usize); 8]> {
+    let mut own: smallvec::SmallVec<[(usize, usize); 8]> =
+        ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    own.sort_unstable();
+    let mut kept = 0usize;
+    for i in 0..own.len() {
+        let (a, b) = own[i];
+        if kept != 0 && a <= own[kept - 1].1 {
+            let last = &mut own[kept - 1];
+            last.1 = last.1.max(b);
+        } else {
+            own[kept] = (a, b);
+            kept += 1;
+        }
+    }
+    own.truncate(kept);
+    own
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3646,11 +3668,21 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.taken_many(arena, number, pieces));
-    let (generation, small_min, small_max, needs_sort) = take_all(number, &mut queued, &mut sc);
-    // Every touched stripe receives the same submission number; this
-    // bookkeeping is independent of copy order and remains under the lock.
-    direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
-    let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
+    let (generation, small_min, small_max, needs_sort) = take_all(number, !queued.is_empty(), &mut sc);
+    // Direct hazard tracking still sees all large writes under FEED.
+    direct::sent(queued.iter().chain(sc.large_batches.iter().flatten()).map(|q| (q.at, q.len)), number);
+    // Snapshot barriers for the same generation as the captured bytes.
+    // A concurrent frame flip may change them as soon as FEED is released.
+    let has_small = sc.small_batches.iter().any(|b| !b.is_empty());
+    if has_small {
+        let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
+        if sc.cards_own_gen != own_gen {
+            sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
+            sc.cards_own_gen = own_gen;
+        }
+    }
+    let has_work = has_small || !queued.is_empty() || sc.large_batches.iter().any(|b| !b.is_empty());
+    let heap_info = has_work.then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
     });
@@ -3663,6 +3695,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    append_batches(&mut queued, &mut sc.large_batches, 4096);
+    {
+        let SubmitCoalescer { writes, small_batches, .. } = &mut *sc;
+        append_batches(writes, small_batches, 8192);
+    }
     // The captured queues now belong exclusively to this submission.
     // Sorting here leaves title writer threads free to announce new data.
     if needs_sort {
@@ -3670,11 +3707,6 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
-        let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
-        if sc.cards_own_gen != own_gen {
-            sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
-            sc.cards_own_gen = own_gen;
-        }
         let SubmitCoalescer {
             staging,
             writes,
@@ -4591,6 +4623,17 @@ mod tests {
     }
 
     #[test]
+    fn nexus_card_ranges_merge_overlaps_touching_and_spilled_entries() {
+        let compact = canonical_card_ranges(&[(10, 20), (0, 5), (4, 10), (6, 8), (3, 3), (30, 22)]);
+        assert_eq!(compact.as_slice(), &[(0, 20)]);
+        assert!(!compact.spilled());
+        let many: Vec<_> = (0..30).rev().map(|i| (i * 4, i * 4 + 3)).collect();
+        let disjoint = canonical_card_ranges(&many);
+        assert!(disjoint.iter().eq(many.iter().rev()));
+        assert!(canonical_card_ranges(&[]).is_empty());
+    }
+
+    #[test]
     fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
@@ -5331,6 +5374,22 @@ mod tests {
         let off = append_taken(&mut scratch, src.as_ptr() as usize, src.len());
         assert_eq!(off, 3);
         assert_eq!(scratch, [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn nexus_detached_batches_keep_feed_first_and_never_replay_a_generation() {
+        let mut batches = [vec![5, 9], vec![], vec![1, 2, 3, 4]];
+        let mut out = vec![7];
+        append_batches(&mut out, &mut batches, 3);
+        assert_eq!(out, [7, 5, 9, 1, 2, 3, 4]);
+        assert!(batches.iter().all(Vec::is_empty));
+        assert_eq!(batches[2].capacity(), 0);
+        out.clear();
+        append_batches(&mut out, &mut batches, 3);
+        assert!(out.is_empty());
+        batches[1].push(12);
+        append_batches(&mut out, &mut batches, 3);
+        assert_eq!(out, [12]);
     }
 
     #[test]
