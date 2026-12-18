@@ -5,7 +5,8 @@ Usage: py -3 scripts/nexus-perf-check.py baseline.log [candidate.log]
 Window samples are unweighted; percentile summaries are not pooled frame
 percentiles. The draw threshold is a workload proxy, not a scene identifier.
 Compare the same route, graphics settings and warm-cache state.
-Pacing coverage is explicit: unpaired windows are not evidence of stable FPS.
+Modern pacing batches cover a different interval from throughput samples.
+They are presented separately; they cannot establish a workload-filtered p99.
 The legacy aggregate drop metric is retained; individual counters are also
 reported so the producer-specific meaning can be checked separately.
 """
@@ -18,6 +19,7 @@ import unittest
 
 WINDOW = re.compile(r"([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) ms preparing:.*?\), (\d+) draws/frame; dropped per frame: (\d+) without a host pipeline \((\d+) being made\), (\d+) indirect executions")
 PACING = re.compile(r"times between presents over (\d+) frames: shortest [\d.]+ ms, median ([\d.]+), 95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+);")
+TOTAL = re.compile(r"\btotal interval (\d+) us\b")
 NUMBER = re.compile(r"\b(\w+)=([\d.]+)(?=\s|$)")
 PHASES = ("dt_ms", "prep_ms", "upload_ms", "thin_wait_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms", "copies_ms", "copyback_ms", "present_ms")
 
@@ -41,6 +43,7 @@ def numeric_fields(line):
 def summarize(lines, min_draws=1000):
     windows, hitches, pacing = [], [], []
     pending = None
+    pacing_batches, invalid_batches = [], 0
     invariant_samples = 0
     invariant_violations = {}
     for line in lines:
@@ -52,7 +55,19 @@ def summarize(lines, min_draws=1000):
                     values = tuple(map(float, p.groups()))
                 except ValueError:
                     values = ()
-                if values and all(math.isfinite(v) for v in values) and values[0] > 0:
+                valid = (values and all(math.isfinite(v) for v in values)
+                         and values[0] >= 2 and 0 <= values[1] <= values[2] <= values[3] <= values[4])
+                total = TOTAL.search(line)
+                if total or "total interval" in line:
+                    # The runtime emits these over ~5 seconds. The adjacent
+                    # draw/FPS report covers ~1 second, not these same frames.
+                    count = int(p[1]) if len(p[1]) <= 10 else 0
+                    duration = int(total[1]) if total and len(total[1]) <= 20 else 0
+                    if valid and count and duration:
+                        pacing_batches.append((count, duration, values[3], values[4]))
+                    else:
+                        invalid_batches += 1
+                elif valid:
                     pending = (line.split()[0], values)
             m = WINDOW.search(line)
             if m:
@@ -79,7 +94,22 @@ def summarize(lines, min_draws=1000):
             invariant_samples += bool(observed)
             for key, value in observed.items():
                 invariant_violations[key] = invariant_violations.get(key, 0) + int(value)
+    count = sum(b[0] for b in pacing_batches)
+    duration_us = sum(b[1] for b in pacing_batches)
     return {
+        "present_pacing_unfiltered": {
+            "batches": len(pacing_batches),
+            "invalid_batches": invalid_batches,
+            "samples": count,
+            "mean_present_rate_hz": round(count * 1_000_000 / duration_us, 3) if duration_us else None,
+            "median_of_batch_p99_ms": median([b[2] for b in pacing_batches]),
+            "worst_batch_p99_ms": max((b[2] for b in pacing_batches), default=None),
+            "worst_present_interval_ms": max((b[3] for b in pacing_batches), default=None),
+            # The log rounds p99 to 0.1 ms. A rounded value too close
+            # to the threshold cannot prove that the true value met it.
+            "batches_with_p99_within_30_fps_budget": sum(b[2] + 0.05 <= 1000 / 30 for b in pacing_batches),
+            "batches_with_p99_within_60_fps_budget": sum(b[2] + 0.05 <= 1000 / 60 for b in pacing_batches),
+        },
         "min_draws_per_frame": min_draws,
         "windows": len(windows),
         "median_window_fps": median([w[0] for w in windows]),
@@ -114,6 +144,32 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(result["median_of_window_p95_ms"], 40)
         self.assertEqual(result["windows_with_p95_at_most_33_333_ms"], 0)
         self.assertEqual(result["unpaired_pacing_windows"], 0)
+
+    def test_modern_pacing_uses_measured_time_and_never_inherits_draw_filter(self):
+        p = "2026-12-18T12:00:00Z INFO larp_gpu::host: "
+        result = summarize([
+            p + "times between presents over 60 frames: shortest 10 ms, median 15, 95th percentile 16, 99th 16.6, longest 25; total interval 1000000 us",
+            p + "59 fps, 17 ms/frame (12 ms preparing: copies), 5000 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
+            p + "times between presents over 20 frames: shortest 15 ms, median 24, 95th percentile 26, 99th 33.4, longest 140; total interval 1000000 us",
+        ])
+        stats = result["present_pacing_unfiltered"]
+        self.assertEqual(result["paired_pacing_windows"], 0)
+        self.assertEqual(stats["samples"], 80)
+        self.assertEqual(stats["mean_present_rate_hz"], 40)
+        self.assertEqual(stats["batches_with_p99_within_60_fps_budget"], 1)
+        self.assertEqual(stats["worst_batch_p99_ms"], 33.4)
+        self.assertEqual(stats["worst_present_interval_ms"], 140)
+
+    def test_inverted_pacing_quantiles_fail_closed(self):
+        p = "2026-12-18T12:00:00Z INFO larp_gpu::host: "
+        result = summarize([
+            p + "times between presents over 20 frames: shortest 10 ms, median 16, 95th percentile 20, 99th 18, longest 30; total interval 1000000 us",
+            p + "times between presents over 20 frames: shortest 10 ms, median 16, 95th percentile 18, 99th 20, longest 30; total interval 0 us",
+        ])
+        stats = result["present_pacing_unfiltered"]
+        self.assertEqual(stats["invalid_batches"], 2)
+        self.assertEqual(stats["samples"], 0)
+        self.assertIsNone(stats["mean_present_rate_hz"])
 
     def test_stale_pacing_is_not_reused(self):
         prefix = "2026-12-18T12:00:00.000Z INFO larp_gpu::host: "

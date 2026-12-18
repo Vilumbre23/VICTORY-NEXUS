@@ -73,23 +73,34 @@ fn matches_installation_path(actual: &[u16], expected: &Path) -> bool {
         return false;
     }
     let input = HSTRING::from(expected);
-    let mut expanded = vec![0; 32768];
+    let mut buffer = vec![0; 32768];
     // SAFETY: the input is NUL-terminated; the output buffer is writable.
-    let len = unsafe { GetLongPathNameW(&input, Some(&mut expanded)) } as usize;
-    if len != 0 && len < expanded.len()
-        && actual == Path::new(&string(&expanded[..len]))
-    {
+    let long_len = unsafe { GetLongPathNameW(&input, Some(&mut buffer)) } as usize;
+    let long = (long_len != 0 && long_len < buffer.len()).then(|| string(&buffer[..long_len]));
+    let long_path = long.as_deref().map(Path::new).unwrap_or(expected);
+    if actual == long_path {
         return true;
     }
-    let input = if len != 0 && len < expanded.len() {
-        HSTRING::from(string(&expanded[..len]).as_os_str())
-    } else {
-        input
-    };
+    let input = HSTRING::from(long_path);
     // SAFETY: as above. The input owns a copy, independent of the output.
-    let len = unsafe { GetShortPathNameW(&input, Some(&mut expanded)) } as usize;
-    len != 0 && len < expanded.len()
-        && actual == Path::new(&string(&expanded[..len]))
+    let short_len = unsafe { GetShortPathNameW(&input, Some(&mut buffer)) } as usize;
+    if short_len == 0 || short_len >= buffer.len() {
+        return false;
+    }
+    let short = string(&buffer[..short_len]);
+    let mut short = Path::new(&short).components();
+    let mut actual = actual.components();
+    // A single path may mix spellings, e.g. a shortened profile directory
+    // followed by the original Unicode launcher filename.
+    for long in long_path.components() {
+        let (Some(a), Some(s)) = (actual.next(), short.next()) else {
+            return false;
+        };
+        if a != long && a != s {
+            return false;
+        }
+    }
+    actual.next().is_none() && short.next().is_none()
 }
 
 pub(crate) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
