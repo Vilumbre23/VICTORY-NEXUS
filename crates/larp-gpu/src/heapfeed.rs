@@ -1903,8 +1903,27 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
 /// Move batches in shard order after releasing the producers and FEED.
 /// Reserve once for all sources. Keep burst-sized storage out of the next swap.
 fn append_batches<T>(into: &mut Vec<T>, batches: &mut [Vec<T>], keep: usize) {
-    let extra: usize = batches.iter().map(Vec::len).sum();
+    let mut extra = 0;
+    let mut sources = 0;
+    let mut only = 0;
+    for (i, batch) in batches.iter().enumerate() {
+        if !batch.is_empty() {
+            extra += batch.len();
+            sources += 1;
+            only = i;
+        }
+    }
     if extra == 0 { return; }
+    // A single detached queue can transfer its backing storage without copying
+    // entries. Both sides retain bounded, useful capacity for the next drain.
+    // Keep the ordinary merge for prefixes, bursts, and multiple producers.
+    if sources == 1 && into.is_empty()
+        && (extra..=keep).contains(&into.capacity())
+        && batches[only].capacity() <= keep
+    {
+        std::mem::swap(into, &mut batches[only]);
+        return;
+    }
     into.reserve(extra);
     for batch in batches {
         if !batch.is_empty() {
@@ -5374,6 +5393,26 @@ mod tests {
         let off = append_taken(&mut scratch, src.as_ptr() as usize, src.len());
         assert_eq!(off, 3);
         assert_eq!(scratch, [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn nexus_single_detached_batch_transfers_storage_and_preserves_reuse() {
+        let mut out = Vec::with_capacity(16);
+        let spare = out.as_ptr();
+        let mut source = Vec::with_capacity(16);
+        source.extend([11, 22, 33]);
+        let original = source.as_ptr();
+        let mut batches = [Vec::new(), source];
+        append_batches(&mut out, &mut batches, 32);
+        assert_eq!(out, [11, 22, 33]);
+        assert_eq!(out.as_ptr(), original);
+        assert!(batches[1].is_empty());
+        assert_eq!(batches[1].as_ptr(), spare);
+        out.clear();
+        batches[1].extend([44, 55]);
+        append_batches(&mut out, &mut batches, 32);
+        assert_eq!(out, [44, 55]);
+        assert!(batches.iter().all(Vec::is_empty));
     }
 
     #[test]
