@@ -4689,7 +4689,16 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // LarpRTX 7493619: helper lanes do not participate in host waves.
+        // Their own masked value is a fixed point for these reductions.
+        // Do not change additive, XOR, prefix or cross-half LDS behavior.
+        let fixed_point = matches!(op, Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And);
+        Ok(if prefix.is_none() && fixed_point && self.exchange.is_none() {
+            self.helper_reads_own(x, r)
+        } else {
+            r
+        })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -14302,7 +14311,8 @@ impl<'a> Lower<'a> {
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
-                int(self, r)
+                let value = self.helper_reads_own(a, r);
+                int(self, value)
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
@@ -19576,6 +19586,10 @@ pub(super) mod int_image_load_tests {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 + add }, 128));
         }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        emit_test_pixel(wave64, &words)
+    }
+
+    fn emit_test_pixel(wave64: bool, words: &[u32]) -> Vec<u8> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64,
@@ -19621,6 +19635,17 @@ pub(super) mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    #[test]
+    fn nexus_pixel_lane_read_emits_helper_lane_selection() {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo v4, -1, 0
+        words.extend_from_slice(&vop3(0x360, 0, 256 + 4, 128, 128)); // v_readlane s0, v4, 0
+        words.extend_from_slice(&[vop1(0x006, 4, 0), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        let names = dxil_names(&emit_test_pixel(false, &words));
+        assert!(names.iter().any(|n| n == "dx.op.waveReadLaneAt.i32"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dx.op.isHelperLane.i1"), "{names:?}");
     }
 
     #[test]

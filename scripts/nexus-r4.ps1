@@ -17,6 +17,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_ -]{1,32}$')][string]$PlayerName = 'NexusPlayer',
     [switch]$AskServerPassword,
     [switch]$TraceHitches,
+    [switch]$ShaderLab,
     [ValidateSet(0,4,6)][int]$StorageWorkers = 0,
     [switch]$GateRetry,
     [switch]$ReflexOff,
@@ -37,6 +38,9 @@ param(
     [switch]$Baseline
 )
 $ErrorActionPreference = 'Stop'
+if (!$ShaderLab -or $Online -or $WithVice) {
+    throw 'This experimental shader checkout requires -ShaderLab and clean Story mode.'
+}
 # Clean story profile for the 14700 / RTX 3060. Preserve explicit
 # overrides and leave online and modded sessions on their existing policy.
 # Offline VICE uses the same renderer optimizations as clean story mode.
@@ -100,16 +104,76 @@ if ($ReflexOff) { $profileName += '-reflex-off' }
 if ($crowd) { $profileName += '-crowd' }
 $scaleLabel = if ($UltraQuality) { 'dlss-077' } else { 'dlss-2of3' }
 if ($UltraQuality) { $profileName += '-ultra-quality' }
-$ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
+# An experimental translator can intentionally invalidate verified shader
+# outputs. Do not point it at the ordinary PSO cache or Story saves.
+$labTag = $revision.Substring(0,12)
+$primaryCache = Join-Path $root 'cache'
+$primaryData = Join-Path $root 'data'
+$cacheRoot = Join-Path $root "cache-shader-lab-$labTag"
+$dataRoot = Join-Path $root "data-shader-lab-$labTag"
+$profileName += '-shader-lab'
+$ready = Join-Path $cacheRoot ('nexus-prepared-' + $labTag + '-' + $profileName + '.json')
 $gameFile = Get-Item -LiteralPath $GameExe -ErrorAction Stop
 if ($gameFile -isnot [IO.FileInfo]) { throw 'GameExe must identify a file.' }
 # Resolve once in the caller's directory. Preparation and Play later
 # change location before probing, hashing and passing this path to vodka.
 $GameExe = $gameFile.FullName
 $game = $gameFile.DirectoryName
-foreach ($p in @("$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
-    if (!(Test-Path -LiteralPath $p)) { throw "Missing $p. Do not delete the old cache or saves." }
+function Assert-LabDir([string]$path) {
+    $dir = Get-Item -LiteralPath $path -Force
+    if (!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Not a real lab directory: $path"
+    }
 }
+function Assert-LabLeaf([string]$path) {
+    $file = Get-Item -LiteralPath $path -Force
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Not a real file: $path"
+    }
+}
+function Seed-Lab([string]$destination, [scriptblock]$copy) {
+    if (Test-Path -LiteralPath $destination) {
+        Assert-LabDir $destination
+        return
+    }
+    if ($Action -ne 'Prepare') { throw 'Prepare the shader lab first; no normal cache or saves were changed.' }
+    $stagePath = "$destination.stage-$([Guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $stagePath | Out-Null
+    & $copy $stagePath
+    Move-Item -LiteralPath $stagePath -Destination $destination
+}
+Assert-LabDir $root
+Seed-Lab $cacheRoot {
+    param($stagePath)
+    Assert-LabDir $primaryCache
+    Assert-LabDir "$primaryCache\pipelines"
+    New-Item -ItemType Directory -Path "$stagePath\pipelines" | Out-Null
+    foreach ($name in @('created-pipelines.bin','created-shaders.bin','drawn-pipelines.txt','quad-pipelines.txt')) {
+        $source = Join-Path "$primaryCache\pipelines" $name
+        if ($name -in @('drawn-pipelines.txt','quad-pipelines.txt') -and !(Test-Path -LiteralPath $source)) { continue }
+        Assert-LabLeaf $source
+        $target = Join-Path "$stagePath\pipelines" $name
+        Copy-Item -LiteralPath $source -Destination $target
+        if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
+            throw "Shader lab history copy did not match: $name"
+        }
+    }
+}
+Seed-Lab $dataRoot {
+    param($stagePath)
+    Assert-LabDir $primaryData
+    $source = Join-Path $primaryData '7952987A'
+    Assert-LabDir $source
+    Assert-LabDir "$source\saves"
+    if (Get-ChildItem -LiteralPath $source -Force -Recurse | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+        throw 'Unexpected link in Story data; shader lab will not copy it.'
+    }
+    & robocopy $source "$stagePath\7952987A" /E /XJ /R:2 /W:2 /COPY:DAT /DCOPY:DAT
+    if ($LASTEXITCODE -ge 8) { throw 'Shader lab Story copy failed.' }
+}
+foreach ($p in @("$cacheRoot\pipelines","$dataRoot\7952987A","$dataRoot\7952987A\saves")) { Assert-LabDir $p }
+foreach ($p in @("$cacheRoot\pipelines\created-pipelines.bin","$cacheRoot\pipelines\created-shaders.bin")) { Assert-LabLeaf $p }
+Write-Host "Isolated shader lab: $cacheRoot | Story copy: $dataRoot"
 foreach ($p in @("$root\logs","$root\temp")) {
     New-Item -ItemType Directory -Path $p -Force | Out-Null
 }
@@ -127,9 +191,8 @@ $env:TEMP = "$root\temp"
 $env:TMP = "$root\temp"
 $env:CARGO_TARGET_DIR = "$root\build"
 $env:CARGO_BUILD_JOBS = '6'
-$dataRoot = "$root\data"
 $env:LARP_DATA_DIR = $dataRoot
-$env:LARP_CACHE_DIR = "$root\cache"
+$env:LARP_CACHE_DIR = $cacheRoot
 $env:LARP_GAME_DIR = $game
 $env:LARP_SHADER_REPLACE = "$runtime\shader-replace"
 $env:LARP_DLSS_PATH = "$runtime\dlss"
@@ -212,7 +275,7 @@ function BlobInventory {
     # Metadata fingerprint only: offline preparation validates actual blob
     # payloads. Detect deleted, replaced or truncated files before Play
     # without reading all cached PSOs into RAM again.
-    $dir = Join-Path $root 'cache/pipelines/blobs'
+    $dir = Join-Path $cacheRoot 'pipelines/blobs'
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "Native pipeline blob directory missing: $dir" }
     $entries = New-Object 'System.Collections.Generic.List[string]'
     foreach ($item in ([IO.DirectoryInfo]::new($dir)).EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
@@ -229,7 +292,7 @@ function BlobInventory {
 function Fingerprint {
     $history = [ordered]@{}
     foreach ($n in @('created-pipelines.bin','created-shaders.bin','drawn-pipelines.txt','quad-pipelines.txt')) {
-        $p = Join-Path "$root\cache\pipelines" $n
+        $p = Join-Path "$cacheRoot\pipelines" $n
         $history[$n] = if (Test-Path -LiteralPath $p -PathType Leaf) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } else { 'absent' }
     }
     [ordered]@{

@@ -92,6 +92,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate experimental pixel helper lane
+        if: github.ref_name == 'r5-5-shader-lab'
+        shell: pwsh
+        run: |
+          cargo test --release --locked -p larp-shader --lib --target x86_64-pc-windows-msvc nexus_pixel_lane_read
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   runtime:
     runs-on: windows-2025
     timeout-minutes: 45
