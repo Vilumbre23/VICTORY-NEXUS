@@ -3346,7 +3346,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             }
             // The differing bytes, and their runs (offsets from `a`): the
             // first [`RUNS`] kept, the others counted.
-            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut runs: smallvec::SmallVec<[(usize, usize); RUNS]> = smallvec::SmallVec::new();
             let (mut differing, mut more, mut end, mut kept) = (0u64, 0u32, None::<usize>, false);
             for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
                 differing += 1;
