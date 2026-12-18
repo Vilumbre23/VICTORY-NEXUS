@@ -9,12 +9,15 @@ use std::{
 use crate::{quick_play::ARG, shortcut::Entry};
 #[cfg(test)]
 use ::windows::Win32::System::Com::STGM_READ;
+#[cfg(test)]
+use std::os::windows::ffi::OsStrExt;
 use ::windows::{
     Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
             DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-            FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+            FILE_SHARE_READ, FileDispositionInfo, GetLongPathNameW, GetShortPathNameW,
+            SetFileInformationByHandle,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -22,7 +25,8 @@ use ::windows::{
         },
         UI::{
             Shell::{
-                IShellLinkDataList, IShellLinkW, SHCreateMemStream, SLDF_RUNAS_USER, ShellLink,
+                IShellLinkDataList, IShellLinkW, SHCreateMemStream, SLDF_RUNAS_USER, SLGP_RAWPATH,
+                ShellLink,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
@@ -56,6 +60,38 @@ fn string(buf: &[u16]) -> OsString {
     OsString::from_wide(&buf[..len])
 }
 
+// Shell links can return a long form even when the launcher was started from
+// an 8.3 path (notably a temporary profile). Only expand the trusted paths
+// from this installation, never a path supplied by an arbitrary .lnk.
+fn matches_installation_path(actual: &[u16], expected: &Path) -> bool {
+    let actual = string(actual);
+    let actual = Path::new(&actual);
+    if actual == expected {
+        return true;
+    }
+    if !actual.is_absolute() {
+        return false;
+    }
+    let input = HSTRING::from(expected);
+    let mut expanded = vec![0; 32768];
+    // SAFETY: the input is NUL-terminated; the output buffer is writable.
+    let len = unsafe { GetLongPathNameW(&input, Some(&mut expanded)) } as usize;
+    if len != 0 && len < expanded.len()
+        && actual == Path::new(&string(&expanded[..len]))
+    {
+        return true;
+    }
+    let input = if len != 0 && len < expanded.len() {
+        HSTRING::from(string(&expanded[..len]).as_os_str())
+    } else {
+        input
+    };
+    // SAFETY: as above. The input owns a copy, independent of the output.
+    let len = unsafe { GetShortPathNameW(&input, Some(&mut expanded)) } as usize;
+    len != 0 && len < expanded.len()
+        && actual == Path::new(&string(&expanded[..len]))
+}
+
 pub(crate) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
     inspect_file(&File::open(path)?, exe)
 }
@@ -79,11 +115,11 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
             if link.cast::<IPersistStream>()?.Load(&stream).is_err() {
                 return Ok(None);
             }
-            link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+            link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
             link.GetArguments(&mut args)?;
             link.GetDescription(&mut description)?;
         }
-        if Path::new(&string(&target)) != exe {
+        if !matches_installation_path(&target, exe) {
             return Ok(None);
         }
         let args = string(&args);
@@ -102,9 +138,9 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
             link.GetWorkingDirectory(&mut folder)?;
             link.GetIconLocation(&mut icon, &mut index)?;
             let flags = link.cast::<IShellLinkDataList>()?.GetFlags()?;
-            Ok((Path::new(&string(&icon)) == exe
+            Ok((matches_installation_path(&icon, exe)
                 && index == 0
-                && Some(Path::new(&string(&folder))) == exe.parent()
+                && exe.parent().is_some_and(|parent| matches_installation_path(&folder, parent))
                 && link.GetHotkey()? == 0
                 && link.GetShowCmd()? == SW_SHOWNORMAL
                 && flags & SLDF_RUNAS_USER.0 as u32 == 0)
@@ -207,4 +243,27 @@ fn shell_link_has_the_launcher_icon_and_working_directory() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn shell_link_path_accepts_installation_alias_but_not_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Portable VODKA 日本語.exe");
+    let sibling = dir.path().join("Other launcher.exe");
+    std::fs::write(&exe, b"fixture").unwrap();
+    std::fs::hard_link(&exe, &sibling).unwrap();
+
+    let input = HSTRING::from(exe.as_path());
+    let mut short = vec![0; 32768];
+    // SAFETY: the input and output buffers are valid for the call.
+    let len = unsafe { GetShortPathNameW(&input, Some(&mut short)) } as usize;
+    assert!(len != 0 && len < short.len());
+    let short_path = string(&short[..len]);
+    // If the volume disables 8.3 names the API returns the original path.
+    assert!(matches_installation_path(&short[..len], &exe));
+    let original: Vec<_> = exe.as_os_str().encode_wide().collect();
+    assert!(matches_installation_path(&original, Path::new(&short_path)));
+    let other: Vec<_> = sibling.as_os_str().encode_wide().collect();
+    assert!(!matches_installation_path(&other, &exe));
+    assert!(!matches_installation_path(&[], &exe));
 }
