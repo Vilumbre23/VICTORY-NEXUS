@@ -2683,7 +2683,7 @@ fn check() {
     let mut last_page = usize::MAX;
     // The first differing bytes: the address, what went up, what title
     // memory holds.
-    let mut first: Vec<(usize, u8, u8)> = Vec::new();
+    let mut first: smallvec::SmallVec<[(usize, u8, u8); 16]> = smallvec::SmallVec::new();
     for (a, b) in outside(heap.start, heap.end, &skip) {
         let mut at = a;
         while at < b {
