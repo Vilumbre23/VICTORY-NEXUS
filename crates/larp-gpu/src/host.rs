@@ -6799,6 +6799,15 @@ impl<'a> CopyRangeIndex<'a> {
         owners.all(|o| o == first).then_some(first)
     }
 
+    /// Refreshes used to walk by_copy in owner order. Keep that order for
+    /// validation and command recording, but visit only intersecting ranges.
+    fn refresh_sources(&self, mine: usize, from: usize, to: usize) -> smallvec::SmallVec<[(usize, usize, usize); 4]> {
+        let mut sources: smallvec::SmallVec<[_; 4]> = self.overlaps(from, to)
+            .filter(|&&(owner, _, _)| owner != mine).copied().collect();
+        sources.sort_unstable();
+        sources
+    }
+
     fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, usize)> {
         let candidates = if from >= to {
             &self.ranges[..0]
@@ -6835,6 +6844,31 @@ fn nexus_copy_range_index_defers_sort_until_nonempty_query() {
     assert_eq!(index.overlaps(8, 12).copied().collect::<Vec<_>>(), vec![(2, 8, 12)]);
     assert!(index.sorted.get().is_some());
     assert_eq!(index.overlaps(12, 16).count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_indexed_refresh_sources_match_owner_order_and_keep_readback() {
+    for remote in [4usize, 64] {
+        let mut ranges: Vec<_> = (1..=remote).map(|owner| {
+            let at = 256 + (remote - owner) * 24;
+            (owner, at, at + 22)
+        }).collect();
+        ranges.extend([(0, 20, 32), (3, 48, 96), (2, 96, 128), (4, 40, 60)]);
+        ranges.sort_unstable();
+        let index = CopyRangeIndex::new(&ranges);
+        for from in [0, 20, 31, 32, 40, 60, 90, 96, 128, 250, 276] {
+            for len in [0, 1, 16, 40, 2000] {
+                for mine in [1, 2, 3, 99] {
+                    let to = from + len;
+                    let expected = ranges.iter().copied().filter(|&(o, a, b)| {
+                        from < to && o != mine && a < to && from < b
+                    });
+                    assert!(index.refresh_sources(mine, from, to).into_iter().eq(expected));
+                }
+            }
+        }
+    }
 }
 
 /// Which steps the card can do in queue order instead of settling the flights.
@@ -6996,7 +7030,11 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !any_written(from, to) || !range_index.overlaps(from, to).any(|&(owner, _, _)| owner != mine) {
+                if !any_written(from, to) {
+                    continue;
+                }
+                let intersecting = range_index.refresh_sources(mine, from, to);
+                if intersecting.is_empty() {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -7011,7 +7049,7 @@ fn plan_card_order(
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    for (o, a, b) in intersecting {
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
