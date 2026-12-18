@@ -54,6 +54,7 @@ $root = Split-Path $repo -Parent
 # Serialize Prepare and Play, even if two consoles pass the process check
 # before either has started its native process. Keep the lock file itself.
 $lockPath = Join-Path $root 'nexus-r3-operation.lock'
+$savedEnvironment = $null
 try {
     $operationLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 } catch {
@@ -63,7 +64,8 @@ try {
 if (Get-Process -Name 'vodka*','larp*','game_scarlett_master','cargo','rustc' -ErrorAction SilentlyContinue) {
     throw 'Close all game and build processes first.'
 }
-$revision = (& git -C $repo rev-parse HEAD).Trim()
+$revisionOutput = & git -C $repo rev-parse HEAD
+$revision = ([string]$revisionOutput).Trim()
 if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Cannot identify checkout.' }
 $gitState = & git -C $repo status --porcelain
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
@@ -84,14 +86,28 @@ if ($crowd) { $profileName += '-crowd' }
 $scaleLabel = if ($UltraQuality) { 'dlss-077' } else { 'dlss-2of3' }
 if ($UltraQuality) { $profileName += '-ultra-quality' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
-$game = Split-Path $GameExe -Parent
-foreach ($p in @($GameExe, "$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
+$gameFile = Get-Item -LiteralPath $GameExe -ErrorAction Stop
+if ($gameFile -isnot [IO.FileInfo]) { throw 'GameExe must identify a file.' }
+# Resolve once in the caller's directory. Preparation and Play later
+# change location before probing, hashing and passing this path to vodka.
+$GameExe = $gameFile.FullName
+$game = $gameFile.DirectoryName
+foreach ($p in @("$root\data\7952987A\saves", "$root\cache\pipelines\created-pipelines.bin", "$root\cache\pipelines\created-shaders.bin")) {
     if (!(Test-Path -LiteralPath $p)) { throw "Missing $p. Do not delete the old cache or saves." }
 }
 foreach ($p in @("$root\logs","$root\temp")) {
     New-Item -ItemType Directory -Path $p -Force | Out-Null
 }
-Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+$prefixOverrides = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' })
+$scopedOverrides = @{}
+foreach ($entry in $prefixOverrides) { $scopedOverrides[$entry.Name] = $entry.Value }
+foreach ($name in @('TEMP','TMP','CARGO_TARGET_DIR','CARGO_BUILD_JOBS','RUSTFLAGS','CARGO_PROFILE_RELEASE_LTO','CARGO_PROFILE_RELEASE_CODEGEN_UNITS')) {
+    $scopedOverrides[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+# Enable cleanup only once every inherited value has been captured, and
+# before removing any. An early validation failure must not clear caller variables.
+$savedEnvironment = $scopedOverrides
+foreach ($entry in $prefixOverrides) { Remove-Item -LiteralPath ('Env:' + $entry.Name) }
 $env:TEMP = "$root\temp"
 $env:TMP = "$root\temp"
 $env:CARGO_TARGET_DIR = "$root\build"
@@ -180,7 +196,7 @@ function BlobInventory {
     # Metadata fingerprint only: offline preparation validates actual blob
     # payloads. Detect deleted, replaced or truncated files before Play
     # without reading all cached PSOs into RAM again.
-    $dir = "$root\cache\pipelines\blobs"
+    $dir = Join-Path $root 'cache/pipelines/blobs'
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "Native pipeline blob directory missing: $dir" }
     $entries = New-Object 'System.Collections.Generic.List[string]'
     foreach ($item in ([IO.DirectoryInfo]::new($dir)).EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
@@ -456,7 +472,18 @@ if ($Action -eq 'Prepare') {
 }
 } finally {
     try {
-        Get-ChildItem Env: | Where-Object Name -like 'REVIVED_*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+        if ($null -ne $savedEnvironment) {
+            Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' } |
+                ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
+            foreach ($name in $savedEnvironment.Keys) {
+                $value = $savedEnvironment[$name]
+                if ($null -eq $value) {
+                    Remove-Item -LiteralPath ("Env:" + $name) -ErrorAction SilentlyContinue
+                } else {
+                    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                }
+            }
+        }
     } finally {
         try { Set-Location -LiteralPath $callerLocation }
         finally { $operationLock.Dispose() }
