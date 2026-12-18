@@ -72,6 +72,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
 if ($gitState) { throw 'Checkout has local changes.' }
 $runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12))
 $exe = Join-Path $runtime 'vodka.exe'
+function Assert-NexusRuntimeBuild([string]$Path, [string]$ExpectedRevision) {
+    # Match the release packager's embedded marker without running the exe.
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Path))
+    $ids = @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-[0-9]{14});') |
+        ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    $prefix = $ExpectedRevision.Substring(0, 12) + '-'
+    if ($ids.Count -ne 1 -or !$ids[0].StartsWith($prefix, [StringComparison]::Ordinal)) {
+        throw "Runtime build ID does not match $($ExpectedRevision): $Path. Refusing to prepare or play a stale or foreign executable."
+    }
+}
+if (Test-Path -LiteralPath $exe -PathType Leaf) { Assert-NexusRuntimeBuild $exe $revision }
 if ($OnlineKeyboard -and !$Online) { throw 'OnlineKeyboard requires Online.' }
 if ($Online -and $WithVice) { throw 'VICE and Online must use separate profiles.' }
 if ($Online -and $Server -notmatch '^[A-Za-z0-9.-]+:[0-9]{1,5}$') { throw 'Use host:port for direct connection.' }
@@ -314,6 +325,7 @@ if ($Action -eq 'Prepare') {
             foreach ($name in @('vodka.exe','vodka-launcher.exe')) {
                 if ((Get-FileHash "$stage\$name").Hash -ne (Get-FileHash "$package\$name").Hash) { throw "Package hash mismatch: $name" }
             }
+            Assert-NexusRuntimeBuild (Join-Path $stage 'vodka.exe') $revision
             # Reuse only publisher runtime files, never a previous core/mod.
             foreach ($name in @('D3D12','dlss','fsr','SDL3.dll')) {
                 $old = "$root\runtime\$name"
