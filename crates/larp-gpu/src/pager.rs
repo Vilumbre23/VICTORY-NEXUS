@@ -470,7 +470,7 @@ fn lower_categories() {
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
-    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
     let asked = auto_category_target(asked, process, physical, nvidia_wine);
     if asked == 0 {
         return;
@@ -2142,6 +2142,24 @@ mod tests {
     }
 
     #[test]
+    fn elastic_shrink_rechecks_allocations_under_the_title_lock() {
+        let base = ELASTIC_STEP;
+        let raised = base * 2;
+        let step = |used, budget| elastic_next(budget, base, raised, used, 0, ELASTIC_CALM, 0, 0, raised);
+        with_map_pool(raised, 1, |t, _| {
+            assert_eq!(step(t.used(), t.budget()), base);
+            // A hand-out crosses the proposed budget before the updater gets the lock.
+            t.set_used(base + PAGE as u64);
+            assert_eq!(apply_elastic_step(t, step), None);
+            assert_eq!(t.budget(), raised);
+            assert!(t.allows(0));
+            t.set_used(0);
+            assert_eq!(apply_elastic_step(t, step), Some(base));
+            assert_eq!(t.budget(), base);
+        });
+    }
+
+    #[test]
     fn nexus_elastic_shrinks_past_target_despite_refusals_and_stops_at_the_floor() {
         let step = ELASTIC_STEP;
         let base = 2 * step;
@@ -2161,24 +2179,6 @@ mod tests {
         assert_eq!(ceiling, raised + step);
         assert_eq!(next(ceiling, used, over, step + 1), ceiling);
         assert_eq!(next(ceiling, used, over, 0), raised);
-    }
-
-    #[test]
-    fn elastic_shrink_rechecks_allocations_under_the_title_lock() {
-        let base = ELASTIC_STEP;
-        let raised = base * 2;
-        let step = |used, budget| elastic_next(budget, base, raised, used, 0, ELASTIC_CALM, 0, 0, raised);
-        with_map_pool(raised, 1, |t, _| {
-            assert_eq!(step(t.used(), t.budget()), base);
-            // A hand-out crosses the proposed budget before the updater gets the lock.
-            t.set_used(base + PAGE as u64);
-            assert_eq!(apply_elastic_step(t, step), None);
-            assert_eq!(t.budget(), raised);
-            assert!(t.allows(0));
-            t.set_used(0);
-            assert_eq!(apply_elastic_step(t, step), Some(base));
-            assert_eq!(t.budget(), base);
-        });
     }
 
     #[test]

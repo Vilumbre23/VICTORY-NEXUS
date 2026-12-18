@@ -1,4 +1,4 @@
-name: NEXUS R4 Windows regression
+name: NEXUS Windows regression
 
 on:
   push:
@@ -44,12 +44,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check runtime and tests before linking
+        shell: pwsh
+        run: |
+          cargo check --release --locked --tests -p larp -p larp-gpu -p larp-hle --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile and test GPU regressions
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path ci-logs -Force | Out-Null
           $ErrorActionPreference = 'Continue'
-          cargo test --release --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc nexus_ -- --test-threads=1 2>&1 | Tee-Object -FilePath ci-logs/gpu.txt
+          cargo test --release --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1 nexus_ host::sendprep:: list::thin:: ownedslab:: owned_borrows_survive raw_srv_writes_visible table_const_raw_srv_reuses alias_source_changes_are_local 2>&1 | Tee-Object -FilePath ci-logs/gpu.txt
           $code = $LASTEXITCODE
           exit $code
       - name: Compile and test HLE regressions
@@ -57,9 +62,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo test --release --locked -p larp-hle --lib --target x86_64-pc-windows-msvc nexus_ -- --test-threads=1 2>&1 | Tee-Object -FilePath ci-logs/hle.txt
+          cargo test --release --locked -p larp-hle --lib --target x86_64-pc-windows-msvc -- --test-threads=1 nexus_ grouped_destination_scans destination_groups_only racing_decodes_publish 2>&1 | Tee-Object -FilePath ci-logs/hle.txt
           $code = $LASTEXITCODE
           exit $code
+      - name: Check VSH5, shader profiles and pipeline compatibility
+        shell: pwsh
+        run: |
+          cargo test --release --locked -p larp-shader --features host --test key --target x86_64-pc-windows-msvc -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 runtime
+        shell: pwsh
+        run: |
+          $env:VODKA_BUILD_ID = $env:GITHUB_SHA
+          cargo build --release --locked -p larp --bin vodka --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -68,3 +86,25 @@ jobs:
           path: ci-logs/
           if-no-files-found: ignore
           retention-days: 7
+  launcher:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and test launcher UI
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
