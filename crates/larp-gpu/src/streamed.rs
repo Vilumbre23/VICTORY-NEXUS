@@ -48,7 +48,8 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 
 use smallvec::SmallVec;
 
@@ -86,22 +87,68 @@ impl Windows {
     }
 }
 
-/// The windows last told ([`placed`], [`released`]): our own writes into
-/// window A are found in the registry through them.
-static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// The windows last told. Readers must never translate a write using a CPU
+/// base, size and GPU base from different pager configurations.
+struct WindowCache {
+    writer: Mutex<()>,
+    seq: AtomicUsize,
+    fields: [AtomicUsize; 3],
+}
+
+impl WindowCache {
+    const fn new() -> Self {
+        Self { writer: Mutex::new(()), seq: AtomicUsize::new(0), fields: [const { AtomicUsize::new(0) }; 3] }
+    }
+
+    fn fields(&self) -> Windows {
+        Windows { cpu: self.fields[0].load(Relaxed), size: self.fields[1].load(Relaxed), gpu: self.fields[2].load(Relaxed) }
+    }
+
+    fn snapshot(&self) -> Windows {
+        let before = self.seq.load(Acquire);
+        if before & 1 == 0 {
+            let w = self.fields();
+            fence(Acquire);
+            if self.seq.load(Relaxed) == before {
+                return w;
+            }
+        }
+        // Only an actual remap needs the lock. Avoid spinning if its
+        // publisher was preempted after beginning the update.
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.fields()
+    }
+
+    fn publish(&self, w: Windows) -> bool {
+        if self.snapshot() == w {
+            return false;
+        }
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.fields() == w {
+            return false;
+        }
+        let seq = self.seq.load(Relaxed);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.fields[0].store(w.cpu, Relaxed);
+        self.fields[1].store(w.size, Relaxed);
+        self.fields[2].store(w.gpu, Relaxed);
+        self.seq.store(seq.wrapping_add(2), Release);
+        true
+    }
+}
+
+static WINDOWS: WindowCache = WindowCache::new();
 
 fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
+    let w = WINDOWS.snapshot();
     (w.size != 0).then_some(w)
 }
 
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if !WINDOWS.publish(w) {
         return;
     }
-    WINDOWS[0].store(w.cpu, Relaxed);
-    WINDOWS[2].store(w.gpu, Relaxed);
-    WINDOWS[1].store(w.size, Relaxed);
     tracing::debug!(
         cpu = format_args!("{:#x}", w.cpu),
         gpu = format_args!("{:#x}", w.gpu),
@@ -311,7 +358,36 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::placement_chunks;
+    use super::{WindowCache, Windows, placement_chunks};
+
+    #[test]
+    fn nexus_stream_window_updates_are_coherent_and_unchanged_updates_are_noops() {
+        let cache = WindowCache::new();
+        let a = Windows { cpu: 0x1000, size: 0x1000, gpu: 0x4000 };
+        let b = Windows { cpu: 0x9000, size: 0x2000, gpu: 0x12000 };
+        assert!(cache.publish(a));
+        assert!(!cache.publish(a));
+        assert_eq!(cache.snapshot().bound(0x1500), 0x4500);
+        let ready = std::sync::Barrier::new(3);
+        std::thread::scope(|threads| {
+            let (cache, ready) = (&cache, &ready);
+            for w in [a, b] {
+                threads.spawn(move || {
+                    ready.wait();
+                    for _ in 0..10_000 {
+                        cache.publish(w);
+                    }
+                });
+            }
+            ready.wait();
+            for _ in 0..20_000 {
+                let w = cache.snapshot();
+                assert!(w == a || w == b, "mixed pager windows: {w:?}");
+            }
+        });
+        assert!(cache.publish(b) || cache.snapshot() == b);
+        assert_eq!(cache.snapshot().bound(0x9900), 0x12900);
+    }
 
     #[test]
     fn placement_chunks_filter_zero_ranges_without_spilling() {
