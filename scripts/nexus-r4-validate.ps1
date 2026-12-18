@@ -12,7 +12,7 @@ $root = Split-Path $repo -Parent
 $lock = [IO.File]::Open((Join-Path $root 'nexus-r3-operation.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 $old = @{}
 $logs = $null
-$names = @('CARGO_TARGET_DIR','CARGO_BUILD_JOBS','RUSTFLAGS','CARGO_PROFILE_RELEASE_LTO','CARGO_PROFILE_RELEASE_CODEGEN_UNITS','TEMP','TMP')
+$names = @('CARGO_TARGET_DIR','CARGO_BUILD_JOBS','RUSTFLAGS','CARGO_PROFILE_RELEASE_LTO','CARGO_PROFILE_RELEASE_CODEGEN_UNITS','TEMP','TMP','VODKA_BUILD_ID')
 try {
     if (Get-Process -Name 'vodka*','larp*','game_scarlett_master','cargo','rustc' -ErrorAction SilentlyContinue) {
         throw 'Close game and build processes first.'
@@ -89,11 +89,24 @@ try {
         Run-Step 'app-tests' 'cargo' ($appTest + @('--','--test-threads=1')) -RequireTests
 
         if ($BuildRelease) {
+            $buildId = $revision.Substring(0,12) + '-' + [DateTime]::UtcNow.ToString(
+                'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture
+            )
+            $env:VODKA_BUILD_ID = $buildId
             Run-Step 'app-release' 'cargo' @('build','--release','--locked','-p','larp','--bin','vodka','--target','x86_64-pc-windows-msvc')
             $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/vodka.exe'
             if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Release output missing: $exe" }
+            # Use the same marker format as the packager. A pre-existing
+            # executable or dev build must not earn a passing Release report.
+            $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+            $ids = @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-[0-9]{14});') |
+                ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+            if ($ids.Count -ne 1 -or $ids[0] -cne $buildId) {
+                throw "Release build ID does not match $buildId; logs: $logs"
+            }
             $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-            "SHA256 $hash $exe" | Set-Content -LiteralPath (Join-Path $logs 'release.txt')
+            @("Build ID $buildId", "SHA256 $hash $exe") |
+                Set-Content -LiteralPath (Join-Path $logs 'release.txt')
         } else {
             Run-Step 'app-check' 'cargo' @('check','--release','--locked','-p','larp','--target','x86_64-pc-windows-msvc')
         }
