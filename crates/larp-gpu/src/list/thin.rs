@@ -1884,6 +1884,9 @@ fn largest_first() -> bool {
 // Sample each changing weight once. Sorting directly by remaining_work
 // would compare inconsistent values as translators finish chunks.
 fn rank_batch(pending: &mut [Arc<Recording>], by_size: bool) {
+    if pending.len() < 2 {
+        return;
+    }
     if pending.len() > 16 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
         return;
@@ -2132,7 +2135,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+    let last_done = if threshold != 0 && !slots.is_empty() && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
         trace::last_done(&slots, thin_t0)
     } else {
         None
