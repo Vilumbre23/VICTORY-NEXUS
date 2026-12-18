@@ -234,7 +234,7 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration, u64, Instant) {
+fn next_tick(kind: u32) -> TickPlan {
     let mut clock = clock();
     let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -267,6 +267,48 @@ fn catch_up_tick(tick: u64, wait: Duration, limit: Duration, last: u64, poll: bo
     }
 }
 
+/// Claim a tick when it actually becomes available. Other waiters may
+/// have predicted the same tick without holding the clock over a sleep.
+fn claim_tick(last: &AtomicU64, tick: u64) -> bool {
+    last.fetch_max(tick, Ordering::Relaxed) < tick
+}
+
+type TickPlan = (u64, Duration, Duration, u64, Instant);
+
+fn finish_wait(
+    first: TickPlan,
+    limit: Duration,
+    poll: bool,
+    last: &AtomicU64,
+    mut next: impl FnMut() -> TickPlan,
+    mut sleep: impl FnMut(Instant, Duration) -> Duration,
+    mut adjust: impl FnMut(Duration) -> Duration,
+) -> (HRESULT, Duration, u64) {
+    let started = first.4;
+    let mut plan = first;
+    let mut blocked = Duration::ZERO;
+    loop {
+        let (tick, wait, _, previous, observed) = plan;
+        let elapsed = observed.saturating_duration_since(started);
+        let remaining = limit.saturating_sub(elapsed);
+        let (tick, wait) = catch_up_tick(tick, wait, remaining, previous, poll);
+        let wait = adjust(wait);
+        blocked += sleep(observed, wait.min(remaining));
+        if wait > remaining {
+            return (TIMEOUT, blocked, tick);
+        }
+        if claim_tick(last, tick) {
+            return (S_OK, blocked, tick);
+        }
+        // Start the next plan from the current clock, but do not hand a
+        // losing waiter a fresh timeout or turn a poll into a blocking wait.
+        plan = next();
+        if plan.4.saturating_duration_since(started) >= limit {
+            return (TIMEOUT, blocked, tick);
+        }
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -285,9 +327,9 @@ pub(crate) extern "system" fn wait(
     // Use one clock snapshot for the tick, interval and last observed
     // event. A concurrent FPS setting must not classify this old tick
     // using a different interval.
-    let (tick, wait, interval, previous, observed) = next_tick(kind);
+    let first = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let poll = limit < interval;
+    let poll = limit < first.2;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -298,16 +340,11 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let (tick, wait) = catch_up_tick(tick, wait, limit, previous, poll);
     #[cfg(feature = "replay")]
-    let wait = diagnostic_wait(unpaced(), !poll, wait);
-    let blocked = wait_from(observed, wait.min(limit));
-    let hr = if wait > limit {
-        TIMEOUT
-    } else {
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
-    };
+    let adjust = |wait| diagnostic_wait(unpaced(), !poll, wait);
+    #[cfg(not(feature = "replay"))]
+    let adjust = |wait| wait;
+    let (hr, blocked, _tick) = finish_wait(first, limit, poll, last(kind), || next_tick(kind), wait_from, adjust);
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -339,8 +376,8 @@ pub(crate) extern "system" fn wait(
         timeout_ms,
         flags,
         hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
+        tick = _tick,
+        wait_us,
         frame = current(),
         "frame wait: returned"
     );
@@ -424,6 +461,37 @@ mod tests {
         assert_eq!(catch_up_tick(9, wait, wait, 5, true), (9, wait));
         assert_eq!(catch_up_tick(9, wait, Duration::from_millis(1), 5, false), (9, wait));
         assert_eq!(catch_up_tick(9, wait, SIXTIETH, 8, false), (9, wait));
+    }
+
+    #[test]
+    fn nexus_competing_frame_waits_cannot_consume_the_same_tick() {
+        let m = Duration::from_millis;
+        let start = Instant::now();
+        let last = AtomicU64::new(6);
+        let first = (7, m(2), m(5), 6, start);
+        let (hr, slept, tick) = finish_wait(first, m(12), false, &last, || unreachable!(), |_, d| d, |d| d);
+        assert_eq!((hr, slept, tick), (S_OK, m(2), 7));
+
+        let (hr, slept, tick) = finish_wait(first, m(12), false, &last,
+            || (8, m(4), m(5), 7, start + m(3)), |_, d| d, |d| d);
+        assert_eq!((hr, slept, tick), (S_OK, m(6), 8));
+        assert_eq!(last.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn nexus_frame_wait_collision_spends_only_the_original_poll_timeout() {
+        let m = Duration::from_millis;
+        let start = Instant::now();
+        let last = AtomicU64::new(7);
+        let first = (7, m(2), m(16), 6, start);
+        let (hr, slept, _) = finish_wait(first, m(5), true, &last,
+            || (8, m(10), m(16), 7, start + m(3)), |_, d| d, |d| d);
+        assert_eq!((hr, slept), (TIMEOUT, m(4)));
+        assert_eq!(last.load(Ordering::Relaxed), 7);
+        let (hr, slept, _) = finish_wait(first, m(5), true, &last,
+            || (8, m(10), m(16), 7, start + m(6)), |_, d| d, |d| d);
+        assert_eq!((hr, slept), (TIMEOUT, m(2)));
+        assert_eq!(last.load(Ordering::Relaxed), 7);
     }
 
     #[test]
