@@ -2592,7 +2592,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 fn canonical_card_ranges(ranges: &[(usize, usize)]) -> smallvec::SmallVec<[(usize, usize); 8]> {
     let mut own: smallvec::SmallVec<[(usize, usize); 8]> =
         ranges.iter().copied().filter(|&(a, b)| a < b).collect();
-    own.sort_unstable();
+    // Published ownership ranges are commonly already ordered.
+    if !own.is_sorted() {
+        own.sort_unstable();
+    }
     let mut kept = 0usize;
     for i in 0..own.len() {
         let (a, b) = own[i];
@@ -3579,7 +3582,7 @@ const LIE_CLOSE: u64 = 4096;
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
 fn lie(queued: &[Queued], chunks: &[Piece]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
+    let mut order: smallvec::SmallVec<[&Queued; 16]> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
