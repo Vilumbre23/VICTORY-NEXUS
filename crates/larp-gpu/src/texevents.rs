@@ -201,21 +201,19 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     let subresources = mips * slices;
     // The ranges of subresources copied, each (first, count).
-    let ranges: Vec<(u32, u32)> = if first == 0 || slices == 1 {
-        let first = first.min(subresources - 1);
-        vec![(first, subresources - first)]
-    } else {
-        let first = first.min(mips - 1);
-        (0..slices).map(|s| (s * mips + first, mips - first)).collect()
-    };
+    let ranges = footprint_ranges(mips, slices, first);
     let mut parts = Vec::with_capacity(subresources as usize);
     let mut subs = Vec::with_capacity(subresources as usize);
     let mut total = 0u64;
+    let mut footprints = Vec::new();
+    let mut rows = Vec::new();
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
         total = total.checked_next_multiple_of(PLACEMENT)?;
-        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-        let mut rows = vec![0u32; count as usize];
+        footprints.resize(count as usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+        rows.resize(count as usize, 0u32);
+        footprints.fill(D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+        rows.fill(0);
         let mut bytes = 0;
         // SAFETY: outputs for `count` subresources.
         unsafe {
@@ -235,7 +233,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
         }
         let range_base = total;
         let mut end = total.checked_add(bytes)?;
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
+        for (i, (mut footprint, rows)) in footprints.iter().copied().zip(rows.iter().copied()).enumerate() {
             footprint.Offset = footprint.Offset.checked_add(range_base)?;
             end = end.max(crate::texture::padded_footprint_end(&footprint, rows)?);
             let sub = start.checked_add(i as u32)?;
@@ -6626,4 +6624,30 @@ fn nexus_texture_union_reuses_input_and_preserves_ranges() {
     let result = union(input);
     assert_eq!(result, vec![(0, 3), (8, 2)]);
     assert_eq!(result.as_ptr(), ptr);
+}
+
+// Generate copy ranges without allocating an intermediate vector.
+fn footprint_ranges(mips: u32, slices: u32, first: u32) -> impl Iterator<Item = (u32, u32)> {
+    let contiguous = first == 0 || slices == 1;
+    let levels = if contiguous { mips * slices } else { mips };
+    let first = first.min(levels - 1);
+    (0..if contiguous { 1 } else { slices }).map(move |s| (s * mips + first, levels - first))
+}
+
+#[test]
+fn nexus_footprint_ranges_match_original() {
+    for mips in 1..=16 {
+        for slices in 1..=32 {
+            for first in 0..=20 {
+                let expected: Vec<_> = if first == 0 || slices == 1 {
+                    let first = first.min(mips * slices - 1);
+                    vec![(first, mips * slices - first)]
+                } else {
+                    let first = first.min(mips - 1);
+                    (0..slices).map(|s| (s * mips + first, mips - first)).collect()
+                };
+                assert!(footprint_ranges(mips, slices, first).eq(expected));
+            }
+        }
+    }
 }
