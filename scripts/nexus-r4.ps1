@@ -38,7 +38,9 @@ param(
 $ErrorActionPreference = 'Stop'
 # Clean story profile for the 14700 / RTX 3060. Preserve explicit
 # overrides and leave online and modded sessions on their existing policy.
-$crowd = !$Baseline -and !$Online -and !$WithVice
+# Offline VICE uses the same renderer optimizations as clean story mode.
+# Keep online and explicit baseline profiles isolated.
+$crowd = !$Baseline -and !$Online
 if ($crowd) {
     if (!$PSBoundParameters.ContainsKey('DeferredLists')) { $DeferredLists = '1' }
     if (!$PSBoundParameters.ContainsKey('ThinPriority')) { $ThinPriority = 'demand' }
