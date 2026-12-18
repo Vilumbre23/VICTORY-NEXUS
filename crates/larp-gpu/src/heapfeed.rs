@@ -2713,19 +2713,23 @@ fn check() {
             at += n;
         }
     }
-    let parts: Vec<String> = by_part
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n > 0)
-        .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
-        .collect();
+    let report = (bytes > 0 || unread > 0) && tracing::enabled!(tracing::Level::DEBUG);
+    let parts: Vec<String> = if report {
+        by_part.iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
         if v != 0 {
             c.fetch_add(v, Ordering::Relaxed);
         }
     }
-    if bytes > 0 || unread > 0 {
+    if report {
         let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
         tracing::debug!(
             "the fed graphics heap at the flip: {bytes} bytes of title memory differ from what went up, in {pages} pages \
