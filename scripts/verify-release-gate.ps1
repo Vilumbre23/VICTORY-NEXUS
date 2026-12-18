@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Checks the release without packaging it. Only Full with -BenchScript or -Virage launches the game.
+Checks the release without packaging it. Only Full with -BenchScript or -Virage launches the game. Evidence compares existing recordings offline.
 .DESCRIPTION
 Use the release DXC and a warm shader cache. Fast checks the build tree or the
 package selected by VODKA_SHADER_REPLACE_DIR. Full checks the executable's
@@ -11,7 +11,7 @@ guard. -DryRun checks inputs and repository changes without building or launchin
 Virage uses external tools, optionally comparing against -VirageBaselineRun.
 -VirageCaptureVisuals adds a separate unscored run for docs/visual-regression.md.
 .EXAMPLE
-.\scripts\verify-release-gate.ps1 -TargetDir F:\DevCaches\vodka-gate
+.\scripts\verify-release-gate.ps1 -Mode Evidence -VirageBaselineRun D:\Bench\A -VirageCandidateRun D:\Bench\B -EvidenceOut D:\Bench\comparison.json
 .EXAMPLE
 .\scripts\verify-release-gate.ps1 -Mode Full -ExePath F:\Build\vodka.exe -BenchScript F:\Tools\Run-Bench.ps1 -CacheSeed F:\Seeds\v0.7.5
 .EXAMPLE
@@ -19,7 +19,7 @@ Virage uses external tools, optionally comparing against -VirageBaselineRun.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Fast', 'Full')][string]$Mode = 'Fast',
+    [ValidateSet('Fast', 'Full', 'Evidence')][string]$Mode = 'Fast',
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$ExePath,
     [string]$BenchScript,
@@ -28,19 +28,40 @@ param(
     [switch]$AllowShaderRebuild,
     [switch]$DryRun,
     [switch]$Virage,
-    [string]$VirageWrapper = 'F:\DevTools\VODKA\virage\run-vodka-virage.ps1',
+    [string]$VirageWrapper,
     [string]$VirageBaselineRun,
+    [string]$VirageCandidateRun,
+    [string]$EvidenceOut,
+    [string]$VisualReview,
     [string]$VirageTrack,
     [switch]$VirageCaptureVisuals
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Mode -eq 'Evidence') {
+    if (!$VirageBaselineRun -or !$VirageCandidateRun -or !$EvidenceOut) {
+        throw 'Evidence requires -VirageBaselineRun, -VirageCandidateRun and -EvidenceOut.'
+    }
+    if ($Virage -or $BenchScript -or $ExePath -or $CacheSeed -or $VirageCaptureVisuals -or $VirageTrack -or $DryRun) {
+        throw 'Evidence reads existing recordings only. Do not pass live or dry-run options.'
+    }
+    if (Test-Path -LiteralPath $EvidenceOut) { throw 'EvidenceOut must be a fresh report path.' }
+    $app = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $comparator = Join-Path $PSScriptRoot 'virage/compare-virage-runs.py'
+    $argv = @('-I','-B',$comparator,$VirageBaselineRun,$VirageCandidateRun,'--json-out',$EvidenceOut)
+    if ($VisualReview) { $argv += @('--review', $VisualReview) }
+    & $app.Source @argv
+    exit $LASTEXITCODE
+}
+if ($VirageCandidateRun -or $EvidenceOut -or $VisualReview) { throw 'Select -Mode Evidence for these options.' }
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 
 function Get-WorkPath([string]$Path) {
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-    if ($full -notlike 'F:\*') { throw "Expected a path on F: $full" }
+    if ($full -notmatch '^[D-Z]:\\') { throw "Use a local drive other than C: $full" }
+    $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+    if (!$disk.IsReady -or $disk.DriveType -ne [IO.DriveType]::Fixed) { throw "Expected a local fixed drive: $full" }
     return $full
 }
 
@@ -125,13 +146,14 @@ function Read-BenchResult([string[]]$Lines, [int]$Rain, [int[]]$GpuSamples) {
 }
 
 function Invoke-WithCache([scriptblock]$Action) {
-    if (Get-Process -Name 'vodka', 'vodka-launcher', 'larp' -ErrorAction SilentlyContinue) {
+    if (Get-Process -Name 'vodka*', 'larp*', 'game_scarlett_master' -ErrorAction SilentlyContinue) {
         throw 'Exit the active session before benchmarking.'
     }
     $bytes = (Get-ChildItem -LiteralPath $CacheSeed -Recurse -File -Force | Measure-Object Length -Sum).Sum
     if (-not $bytes) { throw "Empty cache seed: $CacheSeed" }
-    if ((Get-PSDrive F).Free -lt $bytes + 1GB) {
-        throw "Insufficient space on F: for $bytes bytes of cache plus 1 GiB of working space."
+    $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TargetDir))
+    if ($disk.AvailableFreeSpace -lt $bytes + 1GB) {
+        throw "Insufficient space on $($disk.Name) for $bytes bytes of cache plus 1 GiB of working space."
     }
     $cache = Join-Path $TargetDir ('gate-cache-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $cache | Out-Null
@@ -313,6 +335,7 @@ if ($Mode -eq 'Full') {
         $null = Get-Command nvidia-smi.exe -CommandType Application
     }
     if ($Virage) {
+        if (!$VirageWrapper) { throw 'Full -Virage needs an explicit external -VirageWrapper. Existing sealed runs can use -Mode Evidence instead.' }
         $VirageWrapper = Get-WorkPath $VirageWrapper
         if (-not (Test-Path -LiteralPath $VirageWrapper -PathType Leaf)) { throw "Missing $VirageWrapper." }
         if ($VirageTrack) {
@@ -330,7 +353,8 @@ if ($Mode -eq 'Full') {
     if ($BenchScript -or $Virage) {
         if (-not $CacheSeed) { throw "Supply -CacheSeed with a frozen, version-pinned cache from $Base." }
         $CacheSeed = Get-WorkPath $CacheSeed
-        if ($CacheSeed.TrimEnd('\') -eq 'F:\UserData\XSEmu\runners\larp\cache') {
+        $liveCache = Join-Path (Split-Path -Parent $repo) 'cache'
+        if ($CacheSeed.TrimEnd('\') -in @('F:\UserData\XSEmu\runners\larp\cache', $liveCache)) {
             throw "The live cache cannot prove $Base compatibility. Use a version-pinned -CacheSeed."
         }
         if (-not (Test-Path -LiteralPath $CacheSeed -PathType Container) -or
@@ -352,7 +376,7 @@ $settings = @{
 foreach ($name in @('CARGO_HOME', 'RUSTUP_HOME', 'COREPACK_HOME', 'PNPM_HOME')) {
     $existing = [Environment]::GetEnvironmentVariable($name)
     if ($name -in 'CARGO_HOME', 'RUSTUP_HOME' -and [string]::IsNullOrWhiteSpace($existing)) {
-        throw "Set $name to the existing toolchain directory on F: before running the release gate."
+        throw "Set $name to its existing directory on a local drive other than C: before running the release gate."
     }
     $settings[$name] = if ($existing) { Get-WorkPath $existing } else { Join-Path $TargetDir $name }
 }

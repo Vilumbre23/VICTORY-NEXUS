@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-6-pgo]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-6-pgo, r5-7-evidence]
   workflow_dispatch:
 
 permissions:
@@ -92,6 +92,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  sealed-evidence:
+    if: github.ref_name == 'r5-7-evidence'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify offline benchmark evidence
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s scripts/tests/evidence -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\tests\nexus-evidence-smoke.ps1
   pgo-smoke:
     if: github.ref_name == 'r5-6-pgo'
     runs-on: windows-2025
