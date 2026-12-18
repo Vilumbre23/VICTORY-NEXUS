@@ -380,8 +380,10 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
         return s.clone();
     }
     let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    // Keep the canonical shape if another reader published it meanwhile.
+    // Its cached footprints must not be discarded by a racing constructor.
+    SHAPES.lock().unwrap_or_else(|e| e.into_inner())
+        .entry((*key, first, handle)).or_insert(made).clone()
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
