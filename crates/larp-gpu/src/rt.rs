@@ -3434,7 +3434,8 @@ struct Job {
     top: bool,
     flags: u32,
     count: u32,
-    /// Bottom level: the geometry descriptions (host addresses).
+    /// Bottom level: host addresses, with temporary entries until sizing.
+    /// Recording later fills those entries with the real GPU addresses.
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
@@ -3503,7 +3504,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.empty_gpu) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -3701,7 +3702,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.empty_gpu) {
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -4171,7 +4172,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(dest: u64, inputs: u64, stand_in: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -4181,28 +4182,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
-    let mut job = Job {
-        dest,
-        top,
-        flags,
-        count,
-        geometries: Vec::new(),
-        decodes: Vec::new(),
-        positions: Vec::new(),
-        transforms: Vec::new(),
-        instances: None,
-        array: None,
-        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
-        geom_sig: 0,
-        placement: Placement::Slab,
-        reuse_slab: false,
-        scratch: None,
-        posts: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        described: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        sources: Vec::new(),
-    };
+    let mut job = empty_job(dest, top, flags, count);
     if count == 0 {
         return Some(job);
     }
@@ -4234,7 +4214,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(at + i * 56, stand_in, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -4260,28 +4240,135 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
-/// The host's sizes of `job` built in full (an update's scratch beside them), into
-/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
-/// build sets later (transforms, decoded indices and positions, the instances) present.
+fn empty_job(dest: u64, top: bool, flags: u32, count: u32) -> Job {
+    Job {
+        dest,
+        top,
+        flags,
+        count,
+        geometries: Vec::new(),
+        decodes: Vec::new(),
+        positions: Vec::new(),
+        transforms: Vec::new(),
+        instances: None,
+        array: None,
+        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        geom_sig: 0,
+        placement: Placement::Slab,
+        reuse_slab: false,
+        scratch: None,
+        posts: Vec::new(),
+        #[cfg(feature = "diagnostics")]
+        described: Vec::new(),
+        #[cfg(feature = "diagnostics")]
+        sources: Vec::new(),
+    }
+}
+
+/// Query the full build and its update scratch before recording supplies
+/// the final GPU addresses. The driver reads the array synchronously.
 fn size_job(ready: &Ready, job: &mut Job) {
-    let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    query_job(job, ready.empty_gpu, |inputs, info| {
+        // SAFETY: live descriptors; the query does not dereference GPU addresses.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, info) };
+    });
+}
+
+fn query_job(
+    job: &mut Job,
+    stand_in: u64,
+    query: impl FnOnce(
+        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    ),
+) {
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    // Recording fills in GPU addresses but preserves the presence of each
-    // transform. Only presence, never the stand-in address, enters the hash.
-    job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    // The signature records transform presence, not its temporary address.
+    job.geom_sig = geom_signature(job.top, job.count, &job.geometries);
+    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &job.geometries, instances);
+    query(&inputs, &mut job.info);
+
+    // Keep only real addresses until recording. A packed decode with zero
+    // triangles in particular may never replace its placeholder.
+    for &(g, ..) in &job.transforms {
+        job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
+    }
+    for &(g, ..) in &job.decodes {
+        job.geometries[g].Anonymous.Triangles.IndexBuffer = 0;
+    }
+    for &(g, ..) in &job.positions {
+        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = 0;
+    }
+}
+
+#[cfg(test)]
+mod prebuild_sizing_tests {
+    use super::*;
+
+    const TEMP: u64 = 0x1000;
+
+    fn triangle(transform: u64, indices: u64, vertices: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform, IndexBuffer: indices,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertices, StrideInBytes: 12 },
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    fn addresses(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> (u64, u64, u64) {
+        // SAFETY: the fixture constructs only triangles.
+        let t = unsafe { d.Anonymous.Triangles };
+        (t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress)
+    }
+
+    #[test]
+    fn nexus_rt_prebuild_borrows_array_and_clears_only_pending_addresses() {
+        let flags = ALLOW_UPDATE | PERFORM_UPDATE;
+        let mut job = empty_job(0, false, flags, 2);
+        job.geometries.extend([triangle(0, 0x2000, 0x3000), triangle(TEMP, TEMP, TEMP)]);
+        job.transforms.push((1, 0, [0; 12]));
+        job.decodes.push((1, (0, 0), 0, false, 0));
+        job.positions.push((1, (0, 0), 3, 8));
+        let ptr = job.geometries.as_ptr();
+        let signature = geom_signature(false, 2, &job.geometries);
+        query_job(&mut job, TEMP, |inputs, info| {
+            assert_eq!(inputs.Type, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL);
+            assert_eq!(inputs.NumDescs, 2);
+            assert_eq!(inputs.Flags.0 as u32 & PERFORM_UPDATE, 0);
+            // SAFETY: the live pointer is the borrowed two-element fixture.
+            let descs = unsafe { inputs.Anonymous.pGeometryDescs };
+            assert_eq!(descs, ptr);
+            assert_eq!(addresses(unsafe { &*descs.add(1) }), (TEMP, TEMP, TEMP));
+            info.ScratchDataSizeInBytes = 512;
+        });
+        assert_eq!(job.info.ScratchDataSizeInBytes, 512);
+        assert_eq!(job.flags, flags);
+        assert_eq!(job.geom_sig, signature);
+        assert_eq!(addresses(&job.geometries[0]), (0, 0x2000, 0x3000));
+        assert_eq!(addresses(&job.geometries[1]), (0, 0, 0));
+        assert_ne!(geom_signature(false, 2, &job.geometries), signature);
+    }
+
+    #[test]
+    fn nexus_rt_prebuild_top_level_uses_stand_in_only_with_instances() {
+        for count in [0, 7] {
+            let mut job = empty_job(0, true, 0, count);
+            query_job(&mut job, TEMP, |inputs, _| {
+                assert_eq!(inputs.Type, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
+                assert_eq!(inputs.NumDescs, count);
+                // SAFETY: top-level inputs use the instance-address arm.
+                assert_eq!(unsafe { inputs.Anonymous.InstanceDescs }, if count == 0 { 0 } else { TEMP });
+            });
+            assert!(job.geometries.is_empty());
+            assert_eq!(job.geom_sig, geom_signature(true, count, &[]));
+        }
+    }
 }
 
 thread_local! {
@@ -4785,6 +4872,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
+    stand_in: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
     (
@@ -4797,7 +4885,7 @@ fn geometry(
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+        describe(g, stand_in)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -4840,7 +4928,7 @@ fn geometry(
             let header = gpu - HEADER;
             // (the decoded buffer's address is set when it is made)
             positions = Some(((header & !15, header & 15), stride as u32));
-            0
+            stand_in
         } else {
             gpu
         }
@@ -4872,13 +4960,12 @@ fn geometry(
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
+            (stand_in, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
     unsafe {
         let t = &mut desc.Anonymous.Triangles;
-        t.Transform3x4 = 0;
         t.IndexBuffer = index_gpu;
         t.VertexBuffer.StartAddress = vertex_gpu;
     }
