@@ -529,6 +529,26 @@ impl CopyBatch {
     }
 }
 
+/// Preserve the owning allocation for ordinary copy sends. The usually
+/// smaller readback group stays inline. Both keep producer order.
+fn take_readback_uploads<T>(
+    uploads: &mut Vec<T>, mut readback: impl FnMut(&T) -> bool,
+) -> smallvec::SmallVec<[T; 8]> {
+    uploads.extract_if(.., |upload| readback(upload)).collect()
+}
+
+#[test]
+fn nexus_copy_upload_partition_keeps_storage_and_both_orders() {
+    let mut uploads: Vec<u8> = (0..40).collect();
+    let ptr = uploads.as_ptr();
+    let readbacks = take_readback_uploads(&mut uploads, |i| i % 3 == 1);
+    assert_eq!(uploads.as_ptr(), ptr);
+    assert_eq!(&uploads[..], (0..40).filter(|i| i % 3 != 1).collect::<Vec<_>>());
+    assert_eq!(&readbacks[..], (0..40).filter(|i| i % 3 == 1).collect::<Vec<_>>());
+    assert!(!take_readback_uploads(&mut uploads, |_| false).spilled());
+    assert_eq!(uploads.as_ptr(), ptr);
+}
+
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
 struct CopySpan {
@@ -10202,7 +10222,7 @@ impl Host {
     /// orders a CPU write into it against that.
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("small_send");
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        let mut owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
             return;
         }
@@ -10212,7 +10232,8 @@ impl Host {
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(number, batch);
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let readbacks = take_readback_uploads(&mut owned, |send| send.copy.readback().is_some());
+        let up = owned;
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -10222,7 +10243,7 @@ impl Host {
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
+            let copies: smallvec::SmallVec<[_; 8]> = up
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -10234,6 +10255,7 @@ impl Host {
                 })
                 .collect();
             batch.record(self, &copies, true);
+            drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -10245,10 +10267,12 @@ impl Host {
                 retire(send.copy);
             }
         }
-        self.readback_up_send(number, owned, coalesce);
+        self.readback_up_send(number, readbacks, coalesce);
     }
 
-    fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
+    fn readback_up_send(
+        &self, number: u64, owned: smallvec::SmallVec<[crate::shadow::OwnedSend; 8]>, coalesce: Option<&mut PreludeSends>,
+    ) {
         if owned.is_empty() {
             return;
         }
@@ -10721,12 +10745,22 @@ impl Host {
         }
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
-        let mut seen = FastSet::default();
-        let textures: Vec<_> = drained.uploads.iter()
-            .map(|u| &*u.hosted)
-            .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-            .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-            .collect();
+        thread_local! {
+            static TEXTURE_SEEN: std::cell::Cell<FastSet<usize>> = std::cell::Cell::new(FastSet::default());
+        }
+        let textures: smallvec::SmallVec<[_; 8]> = if drained.uploads.is_empty() {
+            smallvec::SmallVec::new()
+        } else {
+            let mut seen = TEXTURE_SEEN.take();
+            let textures = drained.uploads.iter()
+                .map(|u| &*u.hosted)
+                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+                .collect();
+            seen.reuse();
+            TEXTURE_SEEN.set(seen);
+            textures
+        };
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
@@ -10737,12 +10771,12 @@ impl Host {
             };
             let ahead = coalesce.is_none();
             crate::cardzones::layer(&list, ahead, "layer: texture uploads");
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+            let to_copy: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
+            let to_read: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
@@ -10796,6 +10830,7 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
         }
+        drop(textures);
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(

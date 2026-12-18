@@ -1,6 +1,6 @@
 //! Bypass the copy-span planner when uploads are already disjoint.
 
-use super::{CopySpan, copy_spans};
+use super::{CopySpan, FastSet, Reuse, copy_spans};
 
 pub(super) struct Upload {
     pub(super) to: usize,
@@ -107,8 +107,24 @@ fn small_spans(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<smallvec::
     Some(spans)
 }
 
+/// Taken objects are often unrelated destinations in producer order,
+/// not pointer order. No spans can overlap or coalesce in this case.
+fn distinct_destinations(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+    thread_local! {
+        static SEEN: std::cell::Cell<FastSet<usize>> = std::cell::Cell::new(FastSet::default());
+    }
+    let mut seen = SEEN.take();
+    let distinct = (0..n).all(|i| {
+        let c = upload(i);
+        c.len != 0 && c.at.checked_add(c.len).is_some() && seen.insert(c.to)
+    });
+    seen.reuse();
+    SEEN.set(seen);
+    distinct
+}
+
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
-    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
+    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) || (n > 4 && distinct_destinations(n, &upload)) {
         Plan::Direct(n)
     } else if n <= 4 && let Some(spans) = small_spans(n, &upload) {
         Plan::SmallSpans(spans)
@@ -184,6 +200,23 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_copy_stream_skips_sort_for_many_independent_objects() {
+        let info = |i| Upload { to: 256 - i, from: 1000, at: 0, offset: i as u64 * 4, len: 4, class: 0 };
+        for count in [5, 17, 128] {
+            let plan = prepare(count, info);
+            assert!(matches!(plan, Plan::Direct(n) if n == count));
+            let mut emitted = Vec::new();
+            plan.emit(info, |i, at, offset, len| emitted.push((i, at, offset, len)));
+            assert_eq!(emitted, (0..count).map(|i| (i, 0, i as u64 * 4, 4)).collect::<Vec<_>>());
+        }
+        // Duplicate destination at the same offset still needs last-writer
+        // handling, and a later call must not see keys from this batch.
+        let overlap = |i| Upload { to: if i == 9 { 256 } else { 256 - i }, ..info(i) };
+        assert!(!matches!(prepare(10, overlap), Plan::Direct(_)));
+        assert!(matches!(prepare(10, info), Plan::Direct(10)));
+    }
 
     #[test]
     fn direct_uploads_fold_only_matching_adjacent_ranges() {
