@@ -1074,7 +1074,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        let stream_yield = self.publish_pressure().is_some();
         Some(Job {
             lane: id,
             seq,
@@ -1108,9 +1108,9 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    fn submit(&mut self, id: u64) -> SubmitWake {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return SubmitWake::default();
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1122,7 +1122,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return SubmitWake::default();
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -1134,6 +1134,7 @@ impl Lanes {
         // Reuse the lane's allocation across batches (larpcity/larp #1984).
         let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
         tracing::trace!(commands = batch.commands.len(), "dstorage: submit");
+        let reads = lane.reads.len();
         for command in batch.commands.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1150,28 +1151,60 @@ impl Lanes {
         }
         batch.destinations.clear();
         batch.limit = lane.room();
+        let statuses = lane.statuses.len();
         drop(batch);
         lane.flush();
-        stats::depth(self.publish_pressure().0);
+        let wake = SubmitWake {
+            new_reads: lane.reads.len() > reads,
+            freed_entries: lane.statuses.len() < statuses,
+        };
+        let depth = self.publish_pressure();
+        if cfg!(feature = "diagnostics") {
+            stats::depth(depth.unwrap_or_else(|| self.lanes.values().map(|lane| lane.reads.len()).sum()));
+        }
+        wake
     }
 
-    // The scheduler lock already serializes lane fronts. Publish only scalars,
-    // never call into the GPU device or take a second queue lock here.
-    // Return queue depth and the GPU scheduler's cached opt-in together so
-    // readers and translators always use the same streaming policy.
-    fn publish_pressure(&self) -> (usize, bool) {
-        let mut waiting = 0;
-        let mut oldest = None;
-        let mut urgent = false;
-        for lane in self.lanes.values() {
-            if let Some((_, _, submitted, _)) = lane.reads.front() {
-                waiting += lane.reads.len();
-                oldest = Some(submitted.at.min(oldest.unwrap_or(submitted.at)));
-                urgent |= lane.class >= 2;
-            }
+    // Publish an empty queue too: the last request still uses the enabled
+    // reader policy. With the policy off the lane iterator is never advanced.
+    fn publish_pressure(&self) -> Option<usize> {
+        let (depth, oldest, urgent) = summarize_pressure(
+            larp_gpu::list::dstorage_pressure_enabled(),
+            self.lanes.values().filter_map(|lane| {
+                let (_, _, submitted, _) = lane.reads.front()?;
+                Some((lane.reads.len(), submitted.at, lane.class >= 2))
+            }),
+        )?;
+        larp_gpu::list::update_dstorage_pressure(depth, oldest, urgent);
+        Some(depth)
+    }
+}
+
+fn summarize_pressure(
+    enabled: bool,
+    queues: impl Iterator<Item = (usize, Instant, bool)>,
+) -> Option<(usize, Option<Instant>, bool)> {
+    enabled.then(|| {
+        queues.fold((0, None, false), |(depth, oldest, urgent), (n, at, high)| {
+            (depth + n, Some(at.min(oldest.unwrap_or(at))), urgent || high)
+        })
+    })
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SubmitWake {
+    new_reads: bool,
+    freed_entries: bool,
+}
+
+impl SubmitWake {
+    fn notify(self, scheduler: &Scheduler) {
+        if self.new_reads {
+            scheduler.work.notify_all();
         }
-        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-        (waiting, enabled)
+        if self.freed_entries {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1564,8 +1597,7 @@ impl Scheduler {
             let submit = !batch.commands.is_empty();
             drop(batch);
             if submit {
-                lanes.submit(id);
-                self.work.notify_all();
+                lanes.submit(id).notify(self);
                 continue;
             }
             lanes.finished_waiters += 1;
@@ -1585,11 +1617,10 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    lanes.submit(id);
-    // Workers recheck the lane predicate under this lock. Release it first
-    // so a woken worker can start a read without contending with Submit.
+    let wake = lanes.submit(id);
+    // Both readers and producers recheck their predicates under this lock.
     drop(lanes);
-    scheduler.work.notify_all();
+    wake.notify(scheduler);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2349,6 +2380,87 @@ mod queue_tests {
         lanes.finish(&urgent, Ok(()));
         lanes.finish(&p1, Ok(()));
         lanes.finish(&p2, Ok(()));
+    }
+
+    #[test]
+    fn nexus_disabled_pressure_does_not_inspect_queues() {
+        assert_eq!(summarize_pressure(false, std::iter::from_fn(|| panic!("walked disabled pressure"))), None);
+        let oldest = Instant::now();
+        let newer = oldest + Duration::from_millis(5);
+        assert_eq!(summarize_pressure(true, [(2, newer, true), (3, oldest, false)].into_iter()), Some((5, Some(oldest), true)));
+        assert_eq!(summarize_pressure(true, std::iter::empty()), Some((0, None, false)));
+    }
+
+    #[test]
+    fn nexus_pressure_publication_distinguishes_a_drained_queue_from_disabled_yielding() {
+        let enabled = larp_gpu::list::dstorage_pressure_enabled();
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(2));
+
+        let first = lanes.start().unwrap();
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(1));
+        lanes.finish(&first, Ok(()));
+        // Age the remaining request without sleeping or relying on lane order.
+        for lane in lanes.lanes.values_mut() {
+            if let Some((_, _, submitted, _)) = lane.reads.front_mut() {
+                submitted.at -= Duration::from_millis(40);
+            }
+        }
+        let last = lanes.start().unwrap();
+        let expected = if enabled {
+            ReadBoost::Urgent
+        } else {
+            ReadBoost::Normal
+        };
+        assert_eq!(last.boost, expected);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(0));
+        lanes.finish(&last, Ok(()));
+    }
+
+    #[test]
+    fn nexus_only_a_read_submission_wakes_readers_and_ready_statuses_free_capacity() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 4));
+        assert_eq!(lanes.submit(1), SubmitWake::default());
+
+        let array = Instance::create(
+            Object::new("dstorage test status", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        ).cast::<Instance<StatusArray>>();
+        // Retain a test reference after the status entry releases its own.
+        add_ref_instance::<StatusArray>(array);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.lock().unwrap().push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        assert_eq!(lanes.submit(1), SubmitWake { new_reads: false, freed_entries: true });
+        // SAFETY: the test still holds a reference and owns the sole status slot.
+        assert_eq!(unsafe { &*array }.state.entries[0].load(Ordering::Acquire), S_OK);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.lock().unwrap().push(Command::Read(QueuedRequest::new(test_req(4096, ZLIB)), None));
+        // A status after the read stays pending, so it frees no slot yet.
+        // SAFETY: the test still owns the array and no worker is running.
+        let entry = unsafe { &*array }.state.entries.first().unwrap();
+        entry.store(E_PENDING, Ordering::Release);
+        add_ref_instance::<StatusArray>(array);
+        lane.unsubmitted.lock().unwrap().push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        assert_eq!(lanes.submit(1), SubmitWake { new_reads: true, freed_entries: false });
+        assert_eq!(lanes.lanes[&1].statuses.len(), 1);
+        assert_eq!(lanes.submit(1), SubmitWake::default());
+        assert_eq!(entry.load(Ordering::Acquire), E_PENDING);
+        let job = lanes.start().unwrap();
+        lanes.finish(&job, Ok(()));
+        assert_eq!(entry.load(Ordering::Acquire), S_OK);
+        release(array);
     }
 
     fn test_req(source_size: u32, options: u64) -> Request {
