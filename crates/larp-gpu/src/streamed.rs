@@ -49,7 +49,7 @@
 //! (`crate::finals`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release as Publish}, fence};
 
 use smallvec::SmallVec;
 
@@ -129,11 +129,11 @@ impl WindowCache {
         }
         let seq = self.seq.load(Relaxed);
         self.seq.store(seq.wrapping_add(1), Relaxed);
-        fence(Release);
+        fence(Publish);
         self.fields[0].store(w.cpu, Relaxed);
         self.fields[1].store(w.size, Relaxed);
         self.fields[2].store(w.gpu, Relaxed);
-        self.seq.store(seq.wrapping_add(2), Release);
+        self.seq.store(seq.wrapping_add(2), Publish);
         true
     }
 }
