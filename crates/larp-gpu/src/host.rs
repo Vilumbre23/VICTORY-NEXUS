@@ -16596,7 +16596,7 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: smallvec::SmallVec<[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32); 4]> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
