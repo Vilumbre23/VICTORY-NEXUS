@@ -1381,6 +1381,13 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// Fault reporting may run inside submission or on the thread that owns
+/// the lock. Take only owned data and never wait for a writer or poison.
+fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
+    let guard = lock.try_lock().ok()?;
+    Some(copy(&guard))
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -1413,7 +1420,10 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
+        text.push_str("; object trail unavailable");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -1432,17 +1442,12 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
-        }
+    let Some(flights) = line_snapshot(0) else {
+        tracing::error!("device removal: line of flights unavailable");
+        return;
     };
-    let flights = flights_of(&line);
     if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+        say_flights(&flights, "in the line at the removal", true);
     }
 }
 
@@ -10857,7 +10862,7 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
+                    say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
@@ -15453,15 +15458,56 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
         .collect()
 }
 
-/// Says `flights` (oldest first, the order they land in; each host queue
-/// runs its own in that order): their numbers, then each one's lists in
-/// the order they run, each with its
-/// pipelines (the title's programs it binds, and of the layer's own passes
-/// the host ray-tracing builds and position copies) and, for the
-/// first `noted` flights in a diagnostics build, the commands it noted
-/// (`LARP_D3D12_DRED`). `what` heads every line; `error` says them as
-/// errors, else as warnings.
-fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+struct FlightReport {
+    number: u64,
+    queue: usize,
+    fence: u64,
+    total: usize,
+    lists: Vec<ListReport>,
+}
+
+struct ListReport {
+    index: usize,
+    order: usize,
+    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    #[cfg(feature = "diagnostics")]
+    notes: Option<(usize, Vec<String>)>,
+}
+
+fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
+    pipelines.map_or_else(|| "unavailable".into(), |p| format!("{p:?}"))
+}
+
+fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
+    try_snapshot(&LINE, |line| flight_snapshot(&flights_of(line), noted))
+}
+
+/// The line pins detached lists only while locked. Take owned metadata
+/// using nested try-locks, then release the line before formatting or logging.
+fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
+    let mut reports = Vec::with_capacity(flights.len());
+    for (i, f) in flights.iter().enumerate() {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (i, noted);
+        let mut lists = Vec::with_capacity(f.order.len());
+        for (order, &index) in f.order.iter().enumerate() {
+            let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
+            lists.push(ListReport {
+                index, order,
+                pipelines: try_snapshot(&list.pipelines, Clone::clone),
+                #[cfg(feature = "diagnostics")]
+                notes: try_snapshot(&list.notes, |notes| {
+                    let take = if i < noted { 400 } else { 0 };
+                    (notes.len(), notes.iter().take(take).map(|n| n.0.clone()).collect())
+                }),
+            });
+        }
+        reports.push(FlightReport { number: f.number, queue: f.queue, fence: f.fence, total: f.order.len(), lists });
+    }
+    reports
+}
+
+fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
             if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
@@ -15469,30 +15515,22 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
-    for (i, f) in flights.iter().enumerate() {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (i, noted);
-        for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in flights {
+        for list in &f.lists {
+            let n = list.index;
+            let pipelines = describe_pipelines(list.pipelines.as_deref());
             #[cfg(feature = "diagnostics")]
-            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "diagnostics")]
-            let count = format!("{} commands noted, ", notes.len());
+            let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
-                f.number,
-                crate::queues::name(f.queue),
-                f.fence,
-                k + 1,
-                f.order.len()
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines}",
+                f.number, crate::queues::name(f.queue), f.fence, list.order + 1, f.total
             );
             #[cfg(feature = "diagnostics")]
-            if i < noted {
-                for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+            if let Some((_, notes)) = &list.notes {
+                for note in notes {
+                    say!("{what}, submission {}, list {n} command: {}", f.number, note.chars().take(6000).collect::<String>());
                 }
             }
         }
@@ -15506,16 +15544,15 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let Ok(line) = LINE.try_lock() else {
-        tracing::warn!("unfinished: the line of flights is locked");
+    let Some(flights) = line_snapshot(1) else {
+        tracing::warn!("unfinished: line of flights unavailable");
         return;
     };
-    let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
     }
-    say_flights(&flights, "unfinished", 1, false);
+    say_flights(&flights, "unfinished", false);
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -17874,15 +17911,38 @@ impl Host {
     }
 }
 
+fn tail_notes(notes: &Mutex<Vec<Note>>) -> Option<(usize, Vec<String>)> {
+    try_snapshot(notes, |notes| {
+        (notes.len(), notes.iter().rev().take(6).rev().map(|n| n.0.clone()).collect())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_removal_snapshot_does_not_wait_on_a_held_registry() {
+    let notes = Mutex::new((0..9).map(|i| (format!("n{i}"), None)).collect::<Vec<Note>>());
+    let guard = notes.lock().unwrap();
+    assert_eq!(tail_notes(&notes), None);
+    drop(guard);
+    let (total, snapshot) = tail_notes(&notes).unwrap();
+    assert_eq!(total, 9);
+    notes.lock().unwrap().clear();
+    assert_eq!(snapshot, ["n3", "n4", "n5", "n6", "n7", "n8"]);
+    assert_eq!(describe_pipelines(None), "unavailable");
+}
+
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
-        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _) in notes.iter().rev().take(6).rev() {
-            text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
+        let Some((total, notes)) = tail_notes(&r.notes) else {
+            text.push_str(&format!("; list {i} notes unavailable"));
+            continue;
+        };
+        for n in notes {
+            text.push_str(&format!("; list {i} of {}, of its {total}: {n}", runs.len()));
         }
     }
     text
