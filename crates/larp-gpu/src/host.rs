@@ -18925,36 +18925,58 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-// The window thread only requests a check. Keep DXGI calls on the presenter
-// thread, with just one relaxed load on frames without window events.
+// DXGI stays on the presenter thread. Frames without a window event
+// pay just one relaxed load. Coalesce resize/focus requests and allow a
+// bounded retry if DXGI is still handling the transition.
 #[cfg(windows)]
-static CHECK_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+const FULLSCREEN_TRIES: u8 = 3;
+#[cfg(windows)]
+static CHECK_FULLSCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(windows)]
-fn exclusive_after_event(pending: &AtomicBool, query: impl FnOnce() -> Option<bool>) -> bool {
-    if !pending.load(Ordering::Relaxed) {
-        return false;
+fn finish_fullscreen_check(
+    pending: &std::sync::atomic::AtomicU8,
+    operation: impl FnOnce(u8) -> bool,
+) {
+    if pending.load(Ordering::Relaxed) == 0 {
+        return;
     }
-    pending.store(false, Ordering::Relaxed);
-    query() == Some(true)
+    let tries = pending.swap(0, Ordering::Relaxed);
+    if tries != 0 && !operation(tries) && tries > 1 {
+        // A window event arriving during the DXGI calls owns its fresh
+        // budget; never overwrite it with this older, smaller retry.
+        let _ = pending.compare_exchange(0, tries - 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
 fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
-    let exclusive = exclusive_after_event(&CHECK_FULLSCREEN, || {
+    finish_fullscreen_check(&CHECK_FULLSCREEN, |tries| {
         let mut full = windows::core::BOOL(0);
         // SAFETY: a live swap chain and a writable BOOL. Request no output interface.
-        unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.ok()?;
-        Some(full.as_bool())
+        if let Err(error) = unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) } {
+            if tries == 1 {
+                tracing::warn!(%error, "display mode: could not query DXGI fullscreen");
+            }
+            return false;
+        }
+        if !full.as_bool() {
+            return true;
+        }
+        // SAFETY: the presenter owns the swap chain. Windowed mode takes no target.
+        match unsafe { swap_chain.SetFullscreenState(false, None) } {
+            Ok(()) => {
+                tracing::info!("display mode: left DXGI exclusive fullscreen");
+                true
+            }
+            Err(error) => {
+                if tries == 1 {
+                    tracing::warn!(%error, "display mode: could not leave DXGI exclusive fullscreen");
+                }
+                false
+            }
+        }
     });
-    if !exclusive {
-        return;
-    }
-    // SAFETY: the presenter owns the swap chain. Windowed mode takes no target.
-    match unsafe { swap_chain.SetFullscreenState(false, None) } {
-        Ok(()) => tracing::info!("display mode: left DXGI exclusive fullscreen"),
-        Err(e) => tracing::warn!(error = %e, "display mode: could not leave DXGI exclusive fullscreen"),
-    }
 }
 
 /// The result of a swap chain's Present: one other than plain success is
@@ -20098,7 +20120,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     let shown = SHOWN_IN.load(Ordering::Acquire);
     #[cfg(windows)]
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
-        CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+        CHECK_FULLSCREEN.store(FULLSCREEN_TRIES, Ordering::Relaxed);
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
@@ -21942,15 +21964,37 @@ mod borderless_tests {
 
     #[cfg(windows)]
     #[test]
-    fn dxgi_recovery_queries_once_per_event_and_requires_exclusive_mode() {
-        use super::{AtomicBool, Ordering, exclusive_after_event};
-        let pending = AtomicBool::new(false);
-        for state in [None, Some(false), Some(true)] {
-            assert!(!exclusive_after_event(&pending, || panic!("unexpected DXGI query")));
-            pending.store(true, Ordering::Relaxed);
-            assert_eq!(exclusive_after_event(&pending, || state), state == Some(true));
-            assert!(!pending.load(Ordering::Relaxed));
+    fn nexus_dxgi_recovery_retries_but_stops_after_the_budget() {
+        use super::{Ordering, FULLSCREEN_TRIES, finish_fullscreen_check};
+        let pending = std::sync::atomic::AtomicU8::new(0);
+        finish_fullscreen_check(&pending, |_| panic!("unexpected DXGI query"));
+        pending.store(FULLSCREEN_TRIES, Ordering::Relaxed);
+        for left in (1..=FULLSCREEN_TRIES).rev() {
+            finish_fullscreen_check(&pending, |tries| {
+                assert_eq!(tries, left);
+                false
+            });
         }
+        finish_fullscreen_check(&pending, |_| panic!("retry budget exhausted"));
+        pending.store(FULLSCREEN_TRIES, Ordering::Relaxed);
+        finish_fullscreen_check(&pending, |_| true);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nexus_dxgi_recovery_preserves_an_event_during_the_query() {
+        use super::{Ordering, FULLSCREEN_TRIES, finish_fullscreen_check};
+        let pending = std::sync::atomic::AtomicU8::new(2);
+        finish_fullscreen_check(&pending, |_| {
+            pending.store(FULLSCREEN_TRIES, Ordering::Relaxed);
+            false
+        });
+        finish_fullscreen_check(&pending, |tries| {
+            assert_eq!(tries, FULLSCREEN_TRIES);
+            true
+        });
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
     }
 
     #[test]
