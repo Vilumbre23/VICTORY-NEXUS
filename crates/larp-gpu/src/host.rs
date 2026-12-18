@@ -16727,8 +16727,15 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let mut available = None;
+                for (i, (_, flown)) in p.ahead.iter().enumerate() {
+                    if *flown > finished {
+                        air += 1;
+                    } else if available.is_none() {
+                        available = Some(i);
+                    }
+                }
+                available.or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
