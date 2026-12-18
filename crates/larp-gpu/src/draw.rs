@@ -709,7 +709,7 @@ pub(crate) struct State {
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
-    own_cache_list: u64,
+    table_scratch_scope: (u64, u64, Counts),
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
@@ -2502,7 +2502,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
-        self.own_cache_list = 0;
+        self.table_scratch_scope = Default::default();
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
         self.cbv_epoch = 0;
@@ -5264,7 +5264,7 @@ impl State {
             singles,
             list_views,
             byte_views,
-            own_cache_list,
+            table_scratch_scope,
             own_table_cache,
             last_list_view,
             place_slab,
@@ -5375,7 +5375,7 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
-        *own_cache_list = 0;
+        *table_scratch_scope = Default::default();
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
@@ -8980,6 +8980,18 @@ impl State {
         }
     }
 
+    /// A cache hit bypasses resolving the view or making its memory
+    /// readable. Keep cached words only while these source versions agree.
+    /// This removes lookup entries, not slots already held by earlier draws.
+    fn prepare_table_scratch(&mut self, list_id: u64, stage_seq: u64, seen: Counts) {
+        let scope = (list_id, stage_seq, seen);
+        if self.table_scratch_scope != scope {
+            self.table_scratch_scope = scope;
+            self.own_table_cache.clear();
+            self.byte_views.clear();
+        }
+    }
+
     /// A deferred fill replays into the same retained scratch. On a barrier,
     /// revalidate just the requested source. Raw slots remain snapshots.
     fn prepare_cbv_cache(&mut self, refresh: (u64, u64), indirect_epoch: u64, seq: u64) {
@@ -10319,6 +10331,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        self.prepare_table_scratch(list_id, crate::descriptor::stage::seq(), now);
         self.staged_memo.observe_move(now.moved);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
@@ -10392,10 +10405,6 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if self.own_cache_list != list_id {
-                self.own_cache_list = list_id;
-                self.own_table_cache.clear();
-            }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
@@ -15928,6 +15937,39 @@ mod promoted_stage_cache_tests {
             state.prepare_table_srv_cache(source.0, source.1, source.2);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
             assert_eq!(state.fed_table_srv_cache.get(key, true), None);
+        }
+    }
+
+    #[test]
+    fn nexus_table_scratch_rechecks_sources_across_list_and_epoch_changes() {
+        let mut state = State::default();
+        let bytes = (7, [1, 2, 3, 4], 0);
+        let own = (7, 64, 2);
+        let mut list = 12;
+        let mut stage_seq = 3;
+        let mut seen = Counts::default();
+        let null_constants = (7, 0);
+        state.list_views.insert(null_constants, 19);
+        for reason in 0..6 {
+            state.prepare_table_scratch(list, stage_seq, seen);
+            state.byte_views.insert(bytes, 23);
+            state.own_table_cache.insert(own, (7, 128, 8));
+            state.prepare_table_scratch(list, stage_seq, seen);
+            assert_eq!(state.byte_views.get(&bytes), Some(&23));
+            assert_eq!(state.own_table_cache.get(&own), Some(&(7, 128, 8)));
+
+            match reason {
+                0 => list += 1,
+                1 => stage_seq += 1,
+                2 => seen.moved += 1,
+                3 => seen.buffers += 1,
+                4 => seen.textures += 1,
+                _ => seen.objects += 1,
+            };
+            state.prepare_table_scratch(list, stage_seq, seen);
+            assert!(state.byte_views.is_empty());
+            assert!(state.own_table_cache.is_empty());
+            assert_eq!(state.list_views.get(&null_constants), Some(&19));
         }
     }
 
