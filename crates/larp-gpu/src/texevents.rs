@@ -321,14 +321,21 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 /// they meet.
 fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (at, len) in all {
-        match out.last_mut() {
-            Some((a, l)) if *a + *l >= at => *l = (*l).max(at + len - *a),
-            _ => out.push((at, len)),
+    let mut written = 0usize;
+    for read in 0..all.len() {
+        let (at, len) = all[read];
+        if written != 0 {
+            let (a, l) = &mut all[written - 1];
+            if *a + *l >= at {
+                *l = (*l).max(at + len - *a);
+                continue;
+            }
         }
+        all[written] = (at, len);
+        written += 1;
     }
-    out
+    all.truncate(written);
+    all
 }
 
 /// The hash of the runs of `bytes`: of all of them as one when they are a
@@ -6608,4 +6615,15 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
     }
+}
+
+#[test]
+fn nexus_texture_union_reuses_input_and_preserves_ranges() {
+    assert!(union(vec![]).is_empty());
+    assert_eq!(union(vec![(8, 4), (0, 4), (4, 4), (2, 1), (20, 2)]), vec![(0, 12), (20, 2)]);
+    let input = vec![(8, 2), (0, 2), (1, 2)];
+    let ptr = input.as_ptr();
+    let result = union(input);
+    assert_eq!(result, vec![(0, 3), (8, 2)]);
+    assert_eq!(result.as_ptr(), ptr);
 }
