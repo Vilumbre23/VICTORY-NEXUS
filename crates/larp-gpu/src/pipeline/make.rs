@@ -2064,7 +2064,7 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
 }
 
 // Exact PSO state keys measured in the R4 story session, not whole
-// shader families. Prior draw history still wins. Keep at most these six
+// shader families. Prior draw history still wins. Keep only measured
 // candidates under the existing predicted-tier RAM and VRAM checks.
 fn nexus_measured_stall_key(key: &str) -> bool {
     matches!(key,
@@ -2073,7 +2073,16 @@ fn nexus_measured_stall_key(key: &str) -> bool {
         "91a727857c813b9a7e3413b9ffefb4f0" |
         "a097b250f8145a7e9a864442f2ce5f1b" |
         "48171db192197c54131c742b1d64a116" |
-        "860c083c452e76d06f0063ae9d750323")
+        "860c083c452e76d06f0063ae9d750323" |
+        // 7924392: pending indirect geometry and first-use no-depth stalls.
+        "641392772258ced4812a25eaba6b75f7" |
+        "df8644d3623ccdea07470e4b082b9d05" |
+        "512abe90269817aeca617249e5e792ce" |
+        "879045c69dc09710ac3d45d31c83c5d0" |
+        "6211df5d5bdae515523a6793cdd43946" |
+        "720020a6ea9bd34bd59a06a643d8a9a7" |
+        "e145dcf440c70e739c0164c016dca6b5" |
+        "b2509d682ce216cc9e3dcb024a752380")
 }
 
 fn nexus_mark_measured_stall(p: &Pending) {
@@ -2096,6 +2105,8 @@ fn nexus_measured_stalls_match_full_state_key_only() {
     assert!(nexus_measured_stall_key("48171db192197c54131c742b1d64a116"));
     assert!(!nexus_measured_stall_key("48171db192197c54131c742b1d64a117"));
     assert!(!nexus_measured_stall_key("48171db192197c54"));
+    assert!(nexus_measured_stall_key("641392772258ced4812a25eaba6b75f7"));
+    assert!(nexus_measured_stall_key("512abe90269817aeca617249e5e792ce"));
 }
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {

@@ -5480,6 +5480,43 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+/// Build both views from the same valid half-open spans under the line lock.
+fn append_flight_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    back: &[Declared],
+    backs: &[(usize, usize)],
+    closed: &[Closed],
+) -> bool {
+    let before = written.len();
+    let declared = back.iter().flat_map(|(shadow, ranges)| {
+        let owner = std::sync::Arc::as_ptr(shadow) as usize;
+        ranges.iter().map(move |&(a, b)| (owner, a, b))
+    });
+    for (owner, a, b) in declared.chain(backs.iter().map(|&(a, b)| (0, a, b))).chain(closed_in_line(closed)) {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    written.len() != before
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_flight_writes_preserve_aliases_and_ignore_empty_ranges() {
+    let mut written = vec![(10, 20)];
+    let mut owners = vec![(7, 10, 20)];
+    assert!(!append_flight_writes(&mut written, &mut owners, &[], &[(3, 3), (8, 4)], &[]));
+    assert!(append_flight_writes(&mut written, &mut owners, &[], &[(20, 30), (15, 20)], &[]));
+    join_ranges(&mut written, []);
+    join_copy_ranges(&mut owners, []);
+    assert_eq!(written, vec![(10, 30)]);
+    assert_eq!(owners, vec![(0, 15, 30), (7, 10, 20)]);
+    assert!(touches_other(&written, &owners, 7, 15, 16));
+    assert!(!touches_other(&written, &owners, 7, 10, 15));
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -10804,26 +10841,16 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
+            // Rebuild directly in the line's retained allocations. Even
+            // an empty rebuild must publish removal of the last writer.
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
+                    append_flight_writes(written, by_copy, &flight.back, &flight.backs, &flight.closed);
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            join_ranges(written, []);
+            join_copy_ranges(by_copy, []);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -11414,10 +11441,20 @@ impl Host {
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            // Every detached list occurs at least once in `order`. Any
-            // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            // Preserve repeated indices and group order. Small submissions
+            // need no heap allocation for the temporary slice of references.
+            let submit = |runs: &[&HostList]| {
+                self.submit(runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            };
+            match order.as_slice() {
+                &[a] => submit(&[lists[a].host()]),
+                &[a, b] => submit(&[lists[a].host(), lists[b].host()]),
+                &[a, b, c] => submit(&[lists[a].host(), lists[b].host(), lists[c].host()]),
+                _ => {
+                    let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                    submit(&runs)
+                }
+            }
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -11427,26 +11464,12 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            // With no new writes the published index is already current.
+            if append_flight_writes(written, by_copy, &sent.back, &sent.backs, &sent.closed) {
+                join_ranges(written, []);
+                join_copy_ranges(by_copy, []);
+                in_air_changed(written, by_copy);
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -11538,26 +11561,12 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            // With no new writes the published index is already current.
+            if append_flight_writes(written, by_copy, &sent.back, &sent.backs, &sent.closed) {
+                join_ranges(written, []);
+                join_copy_ranges(by_copy, []);
+                in_air_changed(written, by_copy);
+            }
             *flying += 1;
             items.push(Late::Run(Flight {
                 number,
@@ -11872,16 +11881,13 @@ impl Host {
         ends.clear();
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
-            if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
-                return None;
-            }
             let mut waits = FastMap::<usize, Vec<_>>::default();
             for plan in planned.values() {
                 if let &Planned::Wait(list, a, b) = plan {
                     waits.entry(list).or_default().push((a, b));
                 }
             }
-            Some(waits)
+            (!waits.is_empty()).then_some(waits)
         });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);

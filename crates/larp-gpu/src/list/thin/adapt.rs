@@ -132,10 +132,14 @@ fn verdict(pairs: &[(Window, Window)], validated: Option<bool>) -> Verdict {
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
     let ratio = if n == 0 { 1.0 } else if n % 2 == 1 { ratios[n / 2] } else { (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0 };
+    // A 2:1 vote from only half a trial flipped a stable selection
+    // for several minutes in R5. Require at least three actual wins
+    // to overturn a validated mode, keeping the initial vote unchanged.
     let comparable = n * 2 >= PAIRS;
-    let defer = if comparable && wins * 2 > n && ratio < 1.0 - MARGIN {
+    let enough = |votes: usize| votes * 2 > n && (validated.is_none() || votes * 2 >= PAIRS);
+    let defer = if comparable && enough(wins) && ratio < 1.0 - MARGIN {
         true
-    } else if comparable && title_wins * 2 > n && ratio > 1.0 / (1.0 - MARGIN) {
+    } else if comparable && enough(title_wins) && ratio > 1.0 / (1.0 - MARGIN) {
         false
     } else {
         validated.unwrap_or(false)
@@ -332,6 +336,10 @@ mod tests {
     fn nexus_mixed_retrial_preserves_workers_and_clear_losses_can_switch() {
         let window = |ms| Window { frames: 20, ms: 20.0 * ms, steps: 0.0, steps_n: 19, draws: 120_000.0, worst: ms };
         let off = window(50.0);
+        let sparse = [0.95, 1.039, 1.07].map(|ratio| (window(50.0 * ratio), off));
+        assert!(verdict(&sparse, Some(true)).defer);
+        assert!(!verdict(&sparse.map(|(a, b)| (b, a)), Some(false)).defer);
+        assert!(!verdict(&[(window(55.0), off); 3], Some(true)).defer);
         // The R5 log had four comparable pairs, one worker win and a median ratio of 0.997.
         let mixed = [0.9, 0.994, 1.0, 1.1].map(|ratio| (window(50.0 * ratio), off));
         let result = verdict(&mixed, Some(true));
