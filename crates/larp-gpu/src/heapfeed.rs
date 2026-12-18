@@ -3329,7 +3329,8 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             continue;
         }
         let pieces = outside(from, to, cards_own.as_slice());
-        if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
+        let own_index = cards_own.partition_point(|&(_, b)| b <= from);
+        if cards_own.get(own_index).is_some_and(|&(a, _)| a < to) {
             add(reads::OWN, 1);
         }
         for (a, b) in pieces {
