@@ -8973,6 +8973,10 @@ impl State {
         if changed {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            // The fed fast path also bypasses resolving the current copy.
+            // Re-resolve after list/refresh/staging changes, without freeing
+            // slots already named by earlier draws or bundles.
+            self.fed_table_srv_cache.clear();
         }
     }
 
@@ -15900,6 +15904,30 @@ mod promoted_stage_cache_tests {
             state.fed_table_srv_cache.insert(key, 13, 4, true);
             reset(&mut state);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
+        }
+    }
+
+    #[test]
+    fn nexus_fed_table_cache_resolves_again_after_each_source_epoch_change() {
+        let mut state = State::default();
+        let key = (7, 0x1004, 64);
+        let mut source = ((12, 4), 2, 9);
+        for reason in 0..5 {
+            state.prepare_table_srv_cache(source.0, source.1, source.2);
+            state.fed_table_srv_cache.insert(key, 9 + reason, 4, true);
+            // A hot draw on the same state still uses the fast path.
+            state.prepare_table_srv_cache(source.0, source.1, source.2);
+            assert_eq!(state.fed_table_srv_cache.get(key, true), Some((9 + reason, 4)));
+            match reason {
+                0 => source.0.0 += 1, // list
+                1 => source.0.1 += 1, // refresh
+                2 => source.1 += 1,   // staging sequence
+                3 => source.2 += 1,   // moved
+                _ => state.seen.objects_emptied += 1,
+            }
+            state.prepare_table_srv_cache(source.0, source.1, source.2);
+            assert_eq!(state.fed_table_srv_cache.get(key, false), None);
+            assert_eq!(state.fed_table_srv_cache.get(key, true), None);
         }
     }
 

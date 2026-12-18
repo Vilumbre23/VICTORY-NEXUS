@@ -2034,6 +2034,8 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // Counters only; do not repeat the global address lookup in release.
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, &view);
     }
