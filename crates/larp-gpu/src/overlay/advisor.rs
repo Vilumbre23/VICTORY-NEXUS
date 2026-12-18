@@ -485,6 +485,22 @@ fn ready_to_stamp(world: Option<Duration>) -> bool {
     world.is_some_and(|elapsed| elapsed >= Duration::from_secs(5))
 }
 
+fn gpu_tip(fix: GpuFix) -> &'static str {
+    match fix {
+        GpuFix::NeuralRendering => "turn off Neural Rendering or lower DLSS mode",
+        GpuFix::FrameGeneration => "enable Frame Gen or lower DLSS mode",
+        GpuFix::Resolution => "lower DLSS mode or resolution",
+    }
+}
+
+fn cpu_tip(frame_generation: bool) -> &'static str {
+    if frame_generation {
+        "close background apps (graphics won't help)"
+    } else {
+        "enable Frame Gen (lower graphics won't help)"
+    }
+}
+
 impl Diagnosis {
     /// The `Limiter:` row's text, at most [`SUMMARY_MOST`] characters.
     pub fn summary(&self) -> String {
@@ -513,21 +529,22 @@ impl Diagnosis {
             }
             Diagnosis::FrameCap { cap } => format!("FPS cap ({cap} FPS) - raise cap in F10"),
             Diagnosis::GpuBound { busy, fix } => {
-                let fix = match fix {
-                    GpuFix::NeuralRendering => "turn off Neural Rendering or lower DLSS mode",
-                    GpuFix::FrameGeneration => "enable Frame Gen or lower DLSS mode",
-                    GpuFix::Resolution => "lower DLSS mode or resolution",
-                };
-                format!("GPU ({busy:.0}% busy) - {fix}")
+                format!("GPU ({busy:.0}% busy) - {}", gpu_tip(fix))
             }
             Diagnosis::CpuBound { busy, frame_generation } => {
-                let fix = if frame_generation {
-                    "close background apps (graphics won't help)"
-                } else {
-                    "enable Frame Gen (lower graphics won't help)"
-                };
-                format!("CPU (GPU {busy:.0}% busy) - {fix}")
+                format!("CPU (GPU {busy:.0}% busy) - {}", cpu_tip(frame_generation))
             }
+        }
+    }
+
+    /// F10 renders the entire settings panel on a generation change.
+    /// Keep the diagnosis and advice live without making usage drift
+    /// rebuild that menu. F9 and the optional limiter bar still show busy %.
+    fn menu_summary(&self) -> String {
+        match *self {
+            Diagnosis::GpuBound { fix, .. } => format!("GPU - {}", gpu_tip(fix)),
+            Diagnosis::CpuBound { frame_generation, .. } => format!("CPU - {}", cpu_tip(frame_generation)),
+            d => d.summary(),
         }
     }
 
@@ -836,13 +853,15 @@ fn bar_panel(diagnosis: &Diagnosis) -> Panel {
     Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
 }
 
-/// The latest diagnosis, and a number that changes with its summary.
+/// The latest diagnosis, and a number that changes with its F10 summary.
 static LATEST: Mutex<Option<Diagnosis>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn publish(diagnosis: Option<Diagnosis>) {
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-    if latest.map(|d| d.summary()) != diagnosis.map(|d| d.summary()) {
+    // Adapted from Tequila 8f49814: volatile GPU busy samples do not
+    // invalidate the larger settings panel.
+    if latest.map(|d| d.menu_summary()) != diagnosis.map(|d| d.menu_summary()) {
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
     *latest = diagnosis;
@@ -854,7 +873,7 @@ pub fn latest() -> Option<Diagnosis> {
     *LATEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Changes whenever [`latest`]'s summary does: the settings menu draws
+/// Changes whenever [`latest`]'s settings summary does: F10 draws
 /// itself again when it moved.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -862,7 +881,7 @@ pub fn generation() -> u64 {
 
 /// The settings menu's `Limiter:` row: its text and colour.
 pub fn limiter() -> (String, Tone) {
-    latest().map_or_else(|| ("measuring...".into(), Tone::Dim), |d| (d.summary(), d.tone()))
+    latest().map_or_else(|| ("measuring...".into(), Tone::Dim), |d| (d.menu_summary(), d.tone()))
 }
 
 /// What the alerts' state says for the settings menu; empty with nothing
@@ -1723,7 +1742,7 @@ mod tests {
     static GLOBALS: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn the_published_summary_moves_the_generation_only_when_it_changes() {
+    fn nexus_f10_generation_changes_for_advice_but_not_busy_samples() {
         let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let d = Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution };
         publish(Some(d));
@@ -1731,9 +1750,20 @@ mod tests {
         publish(Some(d));
         assert_eq!(generation(), g);
         publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution }));
+        assert_eq!(generation(), g);
+        assert_eq!(limiter().0, "GPU - lower DLSS mode or resolution");
+        assert_eq!(latest().unwrap().short(), "GPU 96% busy");
+        publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::NeuralRendering }));
         assert_ne!(generation(), g);
-        assert_eq!(limiter().0, "GPU (96% busy) - lower DLSS mode or resolution");
+        let g = generation();
+        publish(Some(Diagnosis::CpuBound { busy: 55.0, frame_generation: false }));
+        assert_ne!(generation(), g);
+        let g = generation();
+        publish(Some(Diagnosis::CpuBound { busy: 35.0, frame_generation: false }));
+        assert_eq!(generation(), g);
+        assert_eq!(latest().unwrap().short(), "CPU (GPU 35%)");
         publish(None);
+        assert_ne!(generation(), g);
         assert_eq!(limiter(), ("measuring...".to_owned(), Tone::Dim));
     }
 
