@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-6-pgo]
   workflow_dispatch:
 
 permissions:
@@ -92,6 +92,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  pgo-smoke:
+    if: github.ref_name == 'r5-6-pgo'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify profile collection, merge, reuse and refusal
+        shell: pwsh
+        run: |
+          rustup component add llvm-tools-preview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\tests\nexus-pgo-smoke.ps1
   runtime:
     runs-on: windows-2025
     timeout-minutes: 45
