@@ -3584,13 +3584,21 @@ const LIE_CLOSE: u64 = 4096;
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
 fn lie(queued: &[Queued], chunks: &[Piece]) {
-    let mut order: smallvec::SmallVec<[&Queued; 16]> = queued.iter().collect();
-    order.sort_unstable_by_key(|q| q.at);
+    // Borrow the existing queue when it is already in address order.
+    // Only build a temporary index for out-of-order diagnostic samples.
+    let mut order: smallvec::SmallVec<[&Queued; 16]> = smallvec::SmallVec::new();
+    let sorted = queued.windows(2).all(|w| w[0].at < w[1].at);
+    if !sorted {
+        order.extend(queued.iter());
+        order.sort_unstable_by_key(|q| q.at);
+    }
+    let ordered = if sorted { queued.len() } else { order.len() };
     let mut counts = [0u64; 10];
-    (counts[0], counts[1]) = (1, order.len() as u64);
+    (counts[0], counts[1]) = (1, ordered as u64);
     // The copy before that reaches furthest.
     let mut reach: Option<&Queued> = None;
-    for q in order {
+    for i in 0..ordered {
+        let q = if sorted { &queued[i] } else { order[i] };
         if let Some(r) = reach {
             let end = r.at + r.len;
             match q.at.checked_sub(end) {
