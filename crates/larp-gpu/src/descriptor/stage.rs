@@ -2513,7 +2513,38 @@ impl Sweep {
 
     fn visits(&self, index: usize) -> bool {
         let stripes = SWEEP_FRAMES as usize;
-        (index + stripes - self.first) % stripes < self.count
+        (index % stripes + stripes - self.first) % stripes < self.count
+    }
+
+    // Iterate only due pages, still in ascending order. A wrapped stripe
+    // occupies two ordered spans within each cycle. The control pass still
+    // visits every page in order without forming one range per cycle.
+    fn indices(&self, len: usize) -> impl Iterator<Item = usize> {
+        let stripes = SWEEP_FRAMES as usize;
+        let end = self.first + self.count;
+        let spans = [(0, end.saturating_sub(stripes)), (self.first, end.min(stripes))];
+        let full = self.count == stripes;
+        (0..if full { len } else { 0 }).chain(
+            (0..if full { 0 } else { len }).step_by(stripes).flat_map(move |base| {
+                spans.into_iter().flat_map(move |(from, to)| {
+                    base.saturating_add(from).min(len)..base.saturating_add(to).min(len)
+                })
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_descriptor_sweep_indices_match_the_ordered_reference() {
+    let stripes = SWEEP_FRAMES as usize;
+    for first in 0..stripes {
+        for count in 1..=stripes {
+            let sweep = Sweep { first, count };
+            for len in [0, 1, stripes - 1, stripes, stripes + 1, stripes * 3 + 2, 4096] {
+                assert!(sweep.indices(len).eq((0..len).filter(|&i| sweep.visits(i))));
+            }
+        }
     }
 }
 
@@ -2555,8 +2586,8 @@ pub(crate) fn sweep() {
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
-            let Some(page) = page.get() else { continue };
+        for p in sweep.indices(table.0.len()) {
+            let Some(page) = table.0[p].get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
             }
@@ -2590,10 +2621,8 @@ pub(crate) fn sweep() {
             }
         }
     }
-    for (i, shared) in SHARED.iter().enumerate() {
-        if !sweep.visits(i) {
-            continue;
-        }
+    for i in sweep.indices(SHARED.len()) {
+        let shared = &SHARED[i];
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
