@@ -35,7 +35,11 @@ try {
     } catch {
         if ($_.Exception.Message -notmatch 'fresh report path') { throw }
     }
-    'Offline gate passed: live flags refused and missing evidence fails closed.'
 } finally {
     Remove-Item -LiteralPath $homeDir -Recurse -Force
 }
+# The comparator must return 2 for the incomplete fixture above. After the
+# assertions and cleanup succeed, keep that expected status from becoming
+# the exit status of the smoke test in the GitHub Actions PowerShell wrapper.
+$global:LASTEXITCODE = 0
+'Offline gate passed: live flags refused and missing evidence fails closed.'
