@@ -2054,7 +2054,8 @@ const HITCH_TEXTURE_SEND: usize = 15;
 const HITCH_COPY_SEND: usize = 16;
 const HITCH_CARD_BEFORE: usize = 17;
 const HITCH_CLOSE_LISTS: usize = 18;
-static HITCH_US: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
+pub(crate) const HITCH_THIN_EXTERNAL: usize = 19;
+static HITCH_US: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -17817,6 +17818,7 @@ impl Meter {
                     settle_ms = format_args!("{:.1}", h_us[HITCH_SETTLE] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_external_ms = format_args!("{:.1}", h_us[HITCH_THIN_EXTERNAL] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),

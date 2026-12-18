@@ -29,7 +29,7 @@ NUMBER = re.compile(r"\b(\w+)=([\d.]+)(?=\s|$)")
 PHASES = (
     "dt_ms", "prep_ms", "before_steps_ms", "steps_ms", "upload_ms",
     "texture_send_ms", "copy_send_ms", "card_before_ms", "close_lists_ms",
-    "thin_wait_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms",
+    "thin_wait_ms", "thin_external_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms",
     "copies_ms", "copyback_ms", "present_ms",
 )
 
@@ -229,6 +229,15 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(result["recorded_hitches"], 2)
         self.assertEqual(result["worst_hitches"][0]["dt_ms"], 1119.2)
         self.assertEqual(result["hitch_phase_medians_ms"]["thin_wait_ms"], 776.9)
+
+    def test_external_thin_wait_is_separate_from_submission_wait(self):
+        p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        old = p + "dt_ms=80 draws=3000 thin_wait_ms=10"
+        new = p + "dt_ms=90 draws=3000 thin_wait_ms=20 thin_external_ms=55"
+        self.assertIsNone(summarize([old])["hitch_phase_medians_ms"]["thin_external_ms"])
+        phases = summarize([old, new])["hitch_phase_medians_ms"]
+        self.assertEqual(phases["thin_wait_ms"], 15)
+        self.assertEqual(phases["thin_external_ms"], 55)
 
     def test_upload_breakdown_keeps_legacy_samples_without_inventing_zeros(self):
         prefix = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "

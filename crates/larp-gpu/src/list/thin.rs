@@ -405,7 +405,7 @@ impl Front {
         }
         let wake = {
             let mut ready = held(&READY);
-            if recording.required.load(Acquire) {
+            if recording.urgent() {
                 ready.queue.push_front(recording.clone());
             } else {
                 ready.queue.push_back(recording.clone());
@@ -789,6 +789,39 @@ impl Drop for Submission {
     }
 }
 
+/// An external call (upscaler/RT) needs this recording's prefix now,
+/// even though the title has not submitted its list yet. Keep its
+/// urgency across claim retries and park/unpark boundaries.
+struct ExternalWait<'a> {
+    count: &'a AtomicUsize,
+    _submission: Submission,
+}
+
+impl<'a> ExternalWait<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, AcqRel);
+        Self { count, _submission: Submission::begin() }
+    }
+}
+
+impl Drop for ExternalWait<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Release);
+    }
+}
+
+fn wake_queued_urgent() {
+    let wake = {
+        let ready = held(&READY);
+        urgent_wake_limit(ready.idle, ready.queue.iter(), |r| r.urgent())
+    };
+    wake_workers(wake);
+}
+
+fn urgent_wake_limit<T>(idle: usize, queued: impl Iterator<Item = T>, urgent: impl FnMut(&T) -> bool) -> usize {
+    queued.filter(urgent).take(idle).count()
+}
+
 // Copy and compute signals can unblock another queue. Preserve FIFO ties
 // (and FIFO within each class when the size heuristic is disabled).
 fn work_key(r: &Recording, by_size: bool) -> (bool, u64) {
@@ -803,7 +836,7 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
         let mut graphics = None;
         let mut other = None;
         for (i, recording) in ready.iter().enumerate() {
-            if !recording.required.load(Acquire) {
+            if !recording.urgent() {
                 continue;
             }
             if recording.kind != 0 {
@@ -815,7 +848,7 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
         return ready.remove(other.or(graphics)?);
     }
     let (index, _) = ready.iter().enumerate()
-        .filter(|(_, r)| r.required.load(Acquire))
+        .filter(|(_, r)| r.urgent())
         .min_by_key(|(_, r)| std::cmp::Reverse(work_key(r, by_size)))?;
     ready.remove(index)
 }
@@ -835,7 +868,7 @@ fn handoff(
     current: &Arc<Recording>,
     by_size: bool,
 ) -> Option<Arc<Recording>> {
-    if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
+    if current.urgent() || current.waiters.load(Acquire) != 0 {
         return None;
     }
     let next = take_required(ready, by_size)?;
@@ -1316,6 +1349,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
+    /// Active caller(s) waiting for an external-recording prefix.
+    external_waits: AtomicUsize,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
@@ -1428,6 +1463,7 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
+            external_waits: AtomicUsize::new(0),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
@@ -1450,6 +1486,11 @@ impl Recording {
         } else {
             self.handed.load(Relaxed).saturating_sub(self.translated.load(Relaxed))
         }
+    }
+
+    #[inline]
+    fn urgent(&self) -> bool {
+        self.required.load(Acquire) || self.external_waits.load(Acquire) != 0
     }
 
     fn done(&self) -> bool {
@@ -1496,9 +1537,14 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
+        let finished = || if whole { self.done() } else { self.translated.load(Acquire) >= target };
+        if finished() {
+            return;
+        }
+        let _urgency = ExternalWait::begin(&self.external_waits);
+        wake_queued_urgent();
         loop {
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
+            if finished() {
                 return;
             }
             if self.claim() {
@@ -1506,8 +1552,7 @@ impl Recording {
                 continue;
             }
             let inner = held(&self.inner);
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
+            if finished() {
                 return;
             }
             // A claim can race the worker that takes the next chunk.
@@ -1577,7 +1622,7 @@ impl Recording {
         });
         if demand_prio
             && let Some((s, ep)) = active_epoch
-            && self.required.load(Acquire)
+            && self.urgent()
             && SUBMITTING.load(Acquire) != 0
         {
             WORKER_SLOTS[s].boost_if_epoch(ep, true, false);
@@ -1633,7 +1678,7 @@ impl Recording {
                         // set and never surrender a recording with a waiter.
                         if let Some(active) = active.as_deref_mut()
                             && let Some(count) = active.counter
-                            && !wake && inner.has_pending() && !self.required.load(Acquire)
+                            && !wake && inner.has_pending() && !self.urgent()
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
                             let limit = background_limit(threads(), stream_pressure());
@@ -1648,7 +1693,7 @@ impl Recording {
                         if worker
                             && SUBMITTING.load(Acquire) != 0
                             && completed.is_multiple_of(WORKER_QUANTUM)
-                            && !self.required.load(Acquire)
+                            && !self.urgent()
                             && inner.has_pending()
                             && !wake
                             && let Ok(mut ready) = READY.try_lock()
@@ -1707,7 +1752,7 @@ impl Recording {
             }
             if mode.peak_priority() > 0 && let Some((s, ep)) = active_epoch {
                 let slot = &WORKER_SLOTS[s];
-                let required = self.required.load(Acquire);
+                let required = self.urgent();
                 let waiting = self.waiters.load(Acquire) != 0;
                 if slot.is_boosted() {
                     if demand_prio && should_demote(required, waiting) {
@@ -1891,7 +1936,7 @@ fn start() {
                 loop {
                     if prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
-                        && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
+                        && (!recording.urgent() || SUBMITTING.load(Acquire) == 0)
                     {
                         WORKER_SLOTS[slot].ensure_normal();
                     }
@@ -1952,14 +1997,18 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
+    let started = std::time::Instant::now();
     let recording = {
         let mut front = locked_front(this);
         front.hand_over();
         front.recording.clone()
     };
-    let Some(recording) = recording else { return std::ptr::null() };
-    recording.wait(false);
-    recording.back()
+    let out = recording.map_or(std::ptr::null(), |recording| {
+        recording.wait(false);
+        recording.back()
+    });
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_EXTERNAL, started.elapsed().as_micros() as u64);
+    out
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -2132,6 +2181,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 priority.get_or_insert_with(Submission::begin);
                 r.required.store(true, Release);
             }
+        }
+        if priority.is_some() {
+            // Let already-queued prefixes start before the caller closes
+            // each front under its own recording lock.
+            wake_queued_urgent();
         }
     }
     for &l in lists {
@@ -3848,6 +3902,30 @@ mod scheduler_tests {
         rec.waiters.fetch_sub(1, Release);
         assert!(!inner.needs_wake(false, &rec.waiters));
         assert!(inner.needs_wake(true, &rec.waiters));
+    }
+
+    #[test]
+    fn nexus_thin_external_wait_promotes_only_until_last_waiter_leaves() {
+        let deferred = job(false);
+        let needs_prefix = job(false);
+        let wake = |idle| urgent_wake_limit(idle, [&deferred, &needs_prefix].into_iter(), |r| r.urgent());
+        assert_eq!(wake(4), 0);
+        let first = ExternalWait::begin(&needs_prefix.external_waits);
+        let second = ExternalWait::begin(&needs_prefix.external_waits);
+        assert_eq!(wake(0), 0);
+        assert_eq!(wake(4), 1);
+        let mut queue = VecDeque::from([deferred.clone(), needs_prefix.clone()]);
+        let chosen = take_ready(&mut queue, true, true).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &needs_prefix));
+        assert!(Arc::ptr_eq(queue.front().unwrap(), &deferred));
+        drop(first);
+        assert!(needs_prefix.urgent());
+        drop(second);
+        assert!(!needs_prefix.urgent());
+        needs_prefix.required.store(true, Release);
+        let prefix = ExternalWait::begin(&needs_prefix.external_waits);
+        drop(prefix);
+        assert!(needs_prefix.urgent(), "external completion must not clear the submission mark");
     }
 
     #[test]
