@@ -1120,31 +1120,53 @@ fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
 
 // One admission spans any number of handoffs. A pressure yield returns
 // the admission under READY so the next worker sees the reduced count.
-struct ActiveWorker {
+struct ActiveWorker<'a> {
     slot: usize,
-    counted: bool,
+    counter: Option<&'a AtomicUsize>,
 }
 
-impl ActiveWorker {
-    fn admit(slot: usize) -> Self {
-        ACTIVE_WORKERS.fetch_add(1, AcqRel);
-        Self { slot, counted: true }
+impl<'a> ActiveWorker<'a> {
+    fn admit(slot: usize, counter: Option<&'a AtomicUsize>) -> Self {
+        if let Some(count) = counter {
+            count.fetch_add(1, AcqRel);
+        }
+        Self { slot, counter }
     }
 
     fn yield_excess(&mut self, limit: usize) -> bool {
-        if self.counted && claim_excess(&ACTIVE_WORKERS, limit) {
-            self.counted = false;
+        if self.counter.is_some_and(|count| claim_excess(count, limit)) {
+            self.counter = None;
             return true;
         }
         false
     }
 }
 
-impl Drop for ActiveWorker {
+impl Drop for ActiveWorker<'_> {
     fn drop(&mut self) {
-        if self.counted {
-            ACTIVE_WORKERS.fetch_sub(1, Release);
+        if let Some(count) = self.counter {
+            count.fetch_sub(1, Release);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_thin_counts_only_when_stream_yield_is_enabled() {
+    let count = AtomicUsize::new(0);
+    for enabled in [false, true] {
+        let accounting = enabled.then_some(&count);
+        let mut first = ActiveWorker::admit(3, accounting);
+        let second = ActiveWorker::admit(4, accounting);
+        assert_eq!((first.slot, second.slot), (3, 4));
+        assert_eq!(count.load(Acquire), if enabled { 2 } else { 0 });
+        assert!(!first.yield_excess(2));
+        assert_eq!(first.yield_excess(1), enabled);
+        assert!(!first.yield_excess(0));
+        drop(first);
+        assert_eq!(count.load(Acquire), usize::from(enabled));
+        drop(second);
+        assert_eq!(count.load(Acquire), 0);
     }
 }
 
@@ -1449,7 +1471,7 @@ impl Recording {
         let _ = self.run_slice(None);
     }
 
-    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
+    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker<'_>>) -> Option<Arc<Self>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(active.is_some(), active)))
             .unwrap_or_else(|_| crate::host::fail(format_args!("a thread that translates lists panicked")))
     }
@@ -1461,7 +1483,7 @@ impl Recording {
 
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
-    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
+    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker<'_>>) -> Option<Arc<Self>> {
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
@@ -1532,11 +1554,12 @@ impl Recording {
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
                         if let Some(active) = active.as_deref_mut()
+                            && let Some(count) = active.counter
                             && !wake && inner.has_pending() && !self.required.load(Acquire)
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
                             let limit = background_limit(threads(), stream_pressure());
-                            if ACTIVE_WORKERS.load(Acquire) > limit
+                            if count.load(Acquire) > limit
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
                             {
@@ -1740,6 +1763,9 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    // The flag is process-wide. Keep worker identity, but avoid modifying a
+    // shared cache line on every admission if no worker will consult it.
+    let accounting = stream_enabled().then_some(&ACTIVE_WORKERS);
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -1760,11 +1786,13 @@ fn start() {
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
+                            && accounting.is_some_and(|count| {
+                                count.load(Acquire) >= background_limit(n, stream_pressure())
+                            });
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
-                            break (r, ActiveWorker::admit(slot));
+                            break (r, ActiveWorker::admit(slot, accounting));
                         }
                         // Only a worker about to park must restore unconditionally.
                         // Recheck READY after the OS call, even if it failed.
