@@ -11456,7 +11456,7 @@ impl Host {
         &self,
         submitted: &mut [u64; 2],
         back: &[Declared],
-        copies: Vec<CardCopy>,
+        copies: &mut Vec<CardCopy>,
         flown: bool,
         tail: Option<&SubmissionTail<'_>>,
         coalesce: Option<&mut PreludeSends>,
@@ -11539,10 +11539,9 @@ impl Host {
         // When any buffer overlaps, keep `copies` in its own ExecuteCommandLists
         // so D3D12 implicit decay returns every buffer to `COMMON` between them.
         let merge_copies = if !dirty.is_empty() && !copies.is_empty() {
-            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
-            let copy_keys: Vec<(usize, usize)> =
-                copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)).collect();
-            shadow_sets_disjoint(&dirty_keys, &copy_keys)
+            let dirty_keys = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize);
+            let copy_keys = copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize));
+            shadow_sets_disjoint(dirty_keys, copy_keys)
         } else {
             false
         };
@@ -11633,7 +11632,7 @@ impl Host {
                         }
                     }
                     if merge_copies {
-                        for c in &copies {
+                        for c in copies.iter() {
                             list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                         }
                     }
@@ -11670,7 +11669,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
-                    for c in &copies {
+                    for c in copies.iter() {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
@@ -11688,7 +11687,8 @@ impl Host {
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
-        let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
+        let mut held = Vec::with_capacity(copies.len().saturating_mul(2));
+        held.extend(copies.drain(..).flat_map(|c| [c.src, c.dst]));
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
@@ -13333,6 +13333,7 @@ impl Host {
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         thread_local! {
             static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
+            static SUBMIT_CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -13348,6 +13349,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = SUBMIT_BATCH.take();
+        batch.card_copies = SUBMIT_CARD_COPIES.take();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -13575,7 +13577,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
-        let card_copies = std::mem::take(&mut batch.card_copies);
+        let mut card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
@@ -13702,7 +13704,11 @@ impl Host {
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
-        let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        let card = self.card_before(&mut submitted, &back, &mut card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        // The flight now owns the buffer references. An early return may
+        // leave entries behind; drop those before recycling the capacity.
+        card_copies.reuse();
+        SUBMIT_CARD_COPIES.set(card_copies);
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -16637,6 +16643,8 @@ struct Batch {
     /// An unwind drops these with the batch before its storage can be reused.
     card_copies: Vec<CardCopy>,
     refreshes: Vec<Gathered>,
+    // Queried synchronously below; empty between refresh batches.
+    ahead_ranges: Vec<(usize, usize)>,
     // Reused only after the preceding parallel refresh has joined.
     wide_bytes: Option<std::sync::Arc<AtomicU64>>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
@@ -16797,13 +16805,11 @@ impl Batch {
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
+            self.ahead_ranges.extend(self.refreshes.iter()
                 .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+                .map(|r| (r.from, r.to)));
+            crate::watch::ask_ahead(&self.ahead_ranges);
+            self.ahead_ranges.reuse();
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
@@ -21177,15 +21183,26 @@ mod group_plan_tests {
 /// Whether two sets of buffer identity keys (`dirty` shadow addresses vs `copies`
 /// `(src, dst)` shadow address pairs) are completely disjoint, allowing both to
 /// share one graphics command list without breaking D3D12 implicit `COMMON` decay.
-fn shadow_sets_disjoint(dirty: &[usize], copy_pairs: &[(usize, usize)]) -> bool {
-    if dirty.is_empty() || copy_pairs.is_empty() {
+fn shadow_sets_disjoint(
+    dirty: impl ExactSizeIterator<Item = usize> + Clone,
+    mut copy_pairs: impl ExactSizeIterator<Item = (usize, usize)>,
+) -> bool {
+    if dirty.len() == 0 || copy_pairs.len() == 0 {
         return true;
     }
     if dirty.len() <= 16 {
-        copy_pairs.iter().all(|&(src, dst)| !dirty.contains(&src) && !dirty.contains(&dst))
+        copy_pairs.all(|(src, dst)| !dirty.clone().any(|key| key == src || key == dst))
     } else {
-        let set: FastSet<usize> = dirty.iter().copied().collect();
-        copy_pairs.iter().all(|&(src, dst)| !set.contains(&src) && !set.contains(&dst))
+        thread_local! {
+            static DIRTY_KEYS: std::cell::RefCell<FastSet<usize>> =
+                std::cell::RefCell::new(FastSet::default());
+        }
+        let mut set = DIRTY_KEYS.take();
+        set.extend(dirty);
+        let disjoint = copy_pairs.all(|(src, dst)| !set.contains(&src) && !set.contains(&dst));
+        set.reuse();
+        DIRTY_KEYS.set(set);
+        disjoint
     }
 }
 
@@ -21345,16 +21362,30 @@ mod target_views_and_card_before_tests {
     }
 
     #[test]
-    fn shadow_sets_disjoint_detects_overlap_on_src_or_dst() {
-        assert!(shadow_sets_disjoint(&[], &[(1, 2)]));
-        assert!(shadow_sets_disjoint(&[1, 2], &[]));
-        assert!(shadow_sets_disjoint(&[1, 2, 3], &[(4, 5), (6, 7)]));
-        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(4, 2)]));
-        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(3, 9)]));
+    fn nexus_card_overlap_keeps_source_and_destination_checks() {
+        let check = |dirty: &[usize], copies: &[(usize, usize)]| {
+            shadow_sets_disjoint(dirty.iter().copied(), copies.iter().copied())
+        };
+        assert!(check(&[], &[(1, 2)]));
+        assert!(check(&[1, 2], &[]));
+        assert!(check(&[1, 2, 3], &[(4, 5), (6, 7)]));
+        assert!(!check(&[1, 2, 3], &[(4, 2)]));
+        assert!(!check(&[1, 2, 3], &[(3, 9)]));
 
-        let large_dirty: Vec<usize> = (1..=32).collect();
-        assert!(shadow_sets_disjoint(&large_dirty, &[(100, 200), (300, 400)]));
-        assert!(!shadow_sets_disjoint(&large_dirty, &[(100, 200), (17, 400)]));
+        // Exercise both sides of the cutoff and reuse across unrelated
+        // batches, including duplicates and overlap with the last item.
+        for n in [1, 16, 17, 32, 17, 16] {
+            let dirty: Vec<usize> = (1..=n).map(|x| 2 * x).collect();
+            let prior: Vec<usize> = dirty.iter().map(|&x| x + 100).collect();
+            assert!(!check(&prior, &[(200, 102)]));
+            for src in 0..=70 {
+                for dst in 62..=70 {
+                    let copies = [(102, 103), (src, dst), (src, dst)];
+                    let expected = copies.iter().all(|(a,b)| !dirty.contains(a) && !dirty.contains(b));
+                    assert_eq!(check(&dirty, &copies), expected);
+                }
+            }
+        }
     }
 }
 
