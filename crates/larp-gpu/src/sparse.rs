@@ -172,37 +172,40 @@ pub(crate) struct Span {
 
 /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
 /// has had no user (the time its last user went, in [`crate::host::now_us`]'s microseconds).
-struct Chunk {
+struct Chunk<T = crate::heaps::Tiles> {
     users: u32,
-    tiles: crate::heaps::Tiles,
+    tiles: T,
     mapped: bool,
     idle_at: Option<u64>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
 /// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
-struct Entry {
-    resource: ID3D12Resource,
+struct Entry<T = crate::heaps::Tiles, R = FreeResource> {
+    resource: R,
     chunk: u64,
     width: u64,
     class: Class,
-    chunks: BTreeMap<u32, Chunk>,
+    chunks: BTreeMap<u32, Chunk<T>>,
     dead: bool,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
-struct Registry {
-    buffers: BTreeMap<u64, Entry>,
+struct Registry<T = crate::heaps::Tiles, R = FreeResource> {
+    buffers: BTreeMap<u64, Entry<T, R>>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Registry {}
+struct FreeResource(ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded. The registry still serializes
+// updates to their chunk metadata and holds the COM reference while queued.
+unsafe impl Send for FreeResource {}
 
 static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
@@ -336,7 +339,7 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry { resource: FreeResource(resource.clone()), chunk, width, class, chunks: BTreeMap::new(), dead: false },
             );
             id
         };
@@ -355,49 +358,116 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
-                    }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
-                    return None;
-                }
-            }
-        }
-        if !r.to_map.is_empty() {
-            URGENT.store(true, Ordering::Release);
+        let sync = SpanSync {
+            held: &HELD[self.class as usize],
+            refused: &REFUSED[self.class as usize],
+            pending: &URGENT,
+        };
+        if !span_in(&SPARSE, self.id, first, last, self.chunk, sync, |_| {
+            crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk)
+        }) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(bytes = self.chunk,
+                    "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, counted)");
+            });
+            return None;
         }
         Some(Span { sparse: self.clone(), first, last })
     }
+}
+
+fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if at >= width || chunk == 0 {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some((u32::try_from(at / chunk).ok()?, u32::try_from((end - 1) / chunk).ok()?))
+}
+
+struct SpanSync<'a> {
+    held: &'a AtomicU64,
+    refused: &'a AtomicU64,
+    pending: &'a AtomicBool,
+}
+
+/// Inspect and publish while holding the registry, but reserve and free
+/// heap tiles outside it. Nothing becomes visible until the whole span is
+/// backed. The native queue handoff still goes through the existing send().
+fn span_in<T, R>(
+    registry: &Mutex<Registry<T, R>>,
+    id: u64,
+    first: u32,
+    last: u32,
+    bytes: u64,
+    sync: SpanSync<'_>,
+    mut allocate: impl FnMut(u32) -> Option<T>,
+) -> bool {
+    const MAX_ALLOC_ROUNDS: usize = 8;
+    let mut private = BTreeMap::<u32, T>::new();
+    let mut failed = None;
+
+    for round in 0..=MAX_ALLOC_ROUNDS {
+        let mut duplicate = Vec::new();
+        let mut missing = Vec::new();
+        let refused = {
+            let mut r = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let Registry { buffers, to_map, .. } = &mut *r;
+            let Some(entry) = buffers.get_mut(&id).filter(|entry| !entry.dead) else {
+                return false;
+            };
+
+            // Another recorder may have published one of our private tiles
+            // while the heap allocator ran. Keep the shared version.
+            duplicate.extend(private.extract_if(.., |i, _| entry.chunks.contains_key(i)).map(|(_, tile)| tile));
+            for i in first..=last {
+                if !entry.chunks.contains_key(&i) && !private.contains_key(&i) {
+                    missing.push(i);
+                }
+            }
+            if missing.is_empty() {
+                for i in first..=last {
+                    if let Some(k) = entry.chunks.get_mut(&i) {
+                        k.users += 1;
+                        k.idle_at = None;
+                    } else {
+                        let tiles = private.remove(&i).expect("fully backed span");
+                        entry.chunks.insert(i, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                        to_map.insert((id, i));
+                        sync.held.fetch_add(bytes, Ordering::Relaxed);
+                    }
+                }
+                if !to_map.is_empty() {
+                    // Same handoff as before: send() observes published mappings.
+                    sync.pending.store(true, Ordering::Release);
+                }
+                return true;
+            }
+            // After an allocator refusal, retry only if another recorder
+            // supplied that chunk or a duplicate can return its reservation.
+            round == MAX_ALLOC_ROUNDS || failed.is_some_and(|i| {
+                duplicate.is_empty() && !entry.chunks.contains_key(&i)
+            })
+        };
+        // Explicitly release duplicate tiles before another allocator call.
+        // Early returns above also drop the registry guard before tile storage.
+        drop(duplicate);
+        if refused {
+            drop(private);
+            sync.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        failed = None;
+        for i in missing {
+            match allocate(i) {
+                Some(tiles) => { private.insert(i, tiles); }
+                None => { failed = Some(i); break; }
+            }
+        }
+    }
+    unreachable!("last round always commits or refuses")
 }
 
 impl Drop for Sparse {
@@ -415,7 +485,7 @@ impl Drop for Sparse {
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
-                r.buffers.remove(&self.id).map(|e| e.resource)
+                r.buffers.remove(&self.id).map(|e| e.resource.0)
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
@@ -515,7 +585,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
-                resource: e.resource.clone(),
+                resource: e.resource.0.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
@@ -535,7 +605,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            unmaps.push(Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -546,7 +616,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                unmaps.push(Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -554,7 +624,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
+            ended.push(e.resource.0);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
@@ -742,6 +812,146 @@ pub(crate) mod idle_test {
         assert!(!entry.dead && r.idle.is_empty());
         assert_eq!(entry.chunks.len(), 1);
         assert!(entry.chunks[&1].mapped && entry.chunks[&1].users == 1);
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use std::sync::Weak;
+
+    struct Counters {
+        held: AtomicU64,
+        refused: AtomicU64,
+        pending: AtomicBool,
+    }
+
+    impl Counters {
+        fn new(held: u64) -> Self {
+            Self { held: AtomicU64::new(held), refused: AtomicU64::new(0), pending: AtomicBool::new(false) }
+        }
+
+        fn sync(&self) -> SpanSync<'_> {
+            SpanSync { held: &self.held, refused: &self.refused, pending: &self.pending }
+        }
+    }
+
+    struct Tile {
+        value: u32,
+        registry: Weak<Mutex<Registry<Tile, ()>>>,
+        dropped: Option<Arc<AtomicU64>>,
+    }
+
+    impl Drop for Tile {
+        fn drop(&mut self) {
+            if let Some(dropped) = &self.dropped {
+                if let Some(registry) = self.registry.upgrade() {
+                    assert!(registry.try_lock().is_ok(), "private tile dropped under registry lock");
+                }
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn tile(value: u32) -> Chunk<Tile> {
+        Chunk {
+            users: 1, mapped: true, idle_at: None,
+            tiles: Tile { value, registry: Weak::new(), dropped: None },
+        }
+    }
+
+    fn fixture() -> Arc<Mutex<Registry<Tile, ()>>> {
+        let entry = Entry { resource: (), chunk: 64, width: 256, class: Class::Geometry,
+            chunks: BTreeMap::from([(0, tile(0))]), dead: false };
+        Arc::new(Mutex::new(Registry {
+            buffers: BTreeMap::from([(0, entry)]), next: 1, to_map: BTreeSet::new(),
+            idle: VecDeque::new(), dead: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn nexus_sparse_allocation_runs_off_lock_and_commits_only_a_full_span() {
+        let registry = fixture();
+        let counters = Counters::new(64);
+        assert!(span_in(&registry, 0, 0, 2, 64, counters.sync(), |i| {
+            let r = registry.try_lock().expect("allocator must run off-lock");
+            assert_eq!(r.buffers[&0].chunks.len(), 1);
+            assert_eq!(r.buffers[&0].chunks[&0].users, 1);
+            assert!(r.to_map.is_empty());
+            Some(tile(i).tiles)
+        }));
+        let r = registry.lock().unwrap();
+        assert_eq!(r.buffers[&0].chunks[&0].users, 2);
+        assert_eq!(r.to_map, BTreeSet::from([(0, 1), (0, 2)]));
+        assert_eq!(counters.held.load(Ordering::Relaxed), 192);
+        assert!(counters.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn nexus_sparse_raced_chunk_reuses_live_tile_and_releases_duplicate_off_lock() {
+        let registry = fixture();
+        let counters = Counters::new(64);
+        let dropped = Arc::new(AtomicU64::new(0));
+        assert!(span_in(&registry, 0, 1, 1, 64, counters.sync(), |i| {
+            let mut r = registry.try_lock().unwrap();
+            r.buffers.get_mut(&0).unwrap().chunks.insert(i, tile(77));
+            counters.held.fetch_add(64, Ordering::Relaxed);
+            Some(Tile { value: 11, registry: Arc::downgrade(&registry), dropped: Some(dropped.clone()) })
+        }));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let r = registry.lock().unwrap();
+        assert_eq!(r.buffers[&0].chunks[&1].tiles.value, 77);
+        assert_eq!(r.buffers[&0].chunks[&1].users, 2);
+        assert_eq!(counters.held.load(Ordering::Relaxed), 128);
+        assert!(r.to_map.is_empty());
+    }
+
+    #[test]
+    fn nexus_sparse_failed_span_does_not_publish_or_pin_partial_geometry() {
+        let registry = fixture();
+        let counters = Counters::new(64);
+        let dropped = Arc::new(AtomicU64::new(0));
+        assert!(!span_in(&registry, 0, 0, 3, 64, counters.sync(), |i| {
+            assert!(registry.try_lock().is_ok());
+            (i == 1).then(|| Tile { value: i, registry: Arc::downgrade(&registry), dropped: Some(dropped.clone()) })
+        }));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let r = registry.lock().unwrap();
+        assert_eq!(r.buffers[&0].chunks.len(), 1);
+        assert_eq!(r.buffers[&0].chunks[&0].users, 1);
+        assert!(r.to_map.is_empty());
+        assert_eq!(counters.held.load(Ordering::Relaxed), 64);
+        assert_eq!(counters.refused.load(Ordering::Relaxed), 1);
+        assert!(!counters.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn nexus_sparse_rechecks_failed_allocation_when_another_recorder_supplies_the_chunk() {
+        let registry = fixture();
+        let counters = Counters::new(64);
+        let mut attempts = Vec::new();
+        assert!(span_in(&registry, 0, 1, 2, 64, counters.sync(), |i| {
+            attempts.push(i);
+            if i == 1 {
+                let mut r = registry.try_lock().unwrap();
+                r.buffers.get_mut(&0).unwrap().chunks.insert(i, tile(77));
+                counters.held.fetch_add(64, Ordering::Relaxed);
+                None
+            } else {
+                Some(tile(i).tiles)
+            }
+        }));
+        assert_eq!(attempts, [1, 2]);
+        assert_eq!(counters.refused.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.lock().unwrap().to_map, BTreeSet::from([(0, 2)]));
+    }
+
+    #[test]
+    fn nexus_sparse_span_range_checks_tail_without_overflow() {
+        assert_eq!(span_chunks(256, 64, 64, 0), Some((1, 1)));
+        assert_eq!(span_chunks(256, 64, 35, u64::MAX), Some((0, 3)));
+        assert_eq!(span_chunks(256, 64, 256, 1), None);
+        assert_eq!(span_chunks(u64::MAX, 1, u64::from(u32::MAX) + 1, 1), None);
     }
 }
 
