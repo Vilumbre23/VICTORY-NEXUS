@@ -19532,6 +19532,10 @@ pub(super) mod int_image_load_tests {
     // Evaluate the straight-line lane-number fixture up to its first
     // storeOutput. The high-half-only case can fold to a float constant.
     fn lane_output(dxil: &[u8], lane: u32) -> u32 {
+        lane_output_with_helper(dxil, lane, false)
+    }
+
+    fn lane_output_with_helper(dxil: &[u8], lane: u32, helper: bool) -> u32 {
         let mut values = Vec::<u32>::new();
         let mut output = None;
         dxil_records(dxil, |block, code, ops| {
@@ -19560,6 +19564,9 @@ pub(super) mod int_image_load_tests {
                 (12, 29) => if arg(2) != 0 { arg(0) } else { arg(1) },
                 (12, 34) => match arg(4) {
                     111 => lane,
+                    117 => if helper { 99 } else { arg(6) },
+                    118 => 3, // First active lane in this fixture is 3.
+                    221 => u32::from(helper),
                     31 => arg(5).count_ones(),
                     5 => { output = Some(f32::from_bits(arg(8)) as u32); return; }
                     op => panic!("unexpected lane intrinsic {op}"),
@@ -19641,11 +19648,17 @@ pub(super) mod int_image_load_tests {
     fn nexus_pixel_lane_read_emits_helper_lane_selection() {
         let mut words = Vec::new();
         words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo v4, -1, 0
-        words.extend_from_slice(&vop3(0x360, 0, 256 + 4, 128, 128)); // v_readlane s0, v4, 0
+        words.push(vop1(0x002, 1, 256 + 4)); // v_readfirstlane s1, v4
+        words.extend_from_slice(&vop3(0x360, 0, 256 + 4, 1, 0)); // v_readlane s0, v4, s1
         words.extend_from_slice(&[vop1(0x006, 4, 0), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
-        let names = dxil_names(&emit_test_pixel(false, &words));
+        let dxil = emit_test_pixel(false, &words);
+        let names = dxil_names(&dxil);
         assert!(names.iter().any(|n| n == "dx.op.waveReadLaneAt.i32"), "{names:?}");
         assert!(names.iter().any(|n| n == "dx.op.isHelperLane.i1"), "{names:?}");
+        assert_eq!(lane_output_with_helper(&dxil, 13, false), 3);
+        // An undefined host helper-lane read is deliberately emulated as
+        // 99. It must not reach the export: the helper uses its own 13.
+        assert_eq!(lane_output_with_helper(&dxil, 13, true), 13);
     }
 
     #[test]
