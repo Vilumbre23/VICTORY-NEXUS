@@ -2461,6 +2461,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut out: [usize; 128] = [0; 128];
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
+                let lighting_reorder = order.is_some();
                 if let Some(order) = order {
                     let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
                         (task, (task as *const usize).read())
@@ -2469,8 +2470,14 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
-                for j in 0..count {
-                    ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                // No hoists and no lighting reorder means the ring is already FIFO.
+                // Avoid rewriting shared queue slots while holding the queue mutex.
+                if initial != 0 || lighting_reorder {
+                    for j in 0..count {
+                        if out[j] != tasks[j].0 {
+                            ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                        }
+                    }
                 }
             }
         }
