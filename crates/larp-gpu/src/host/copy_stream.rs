@@ -13,6 +13,7 @@ pub(super) struct Upload {
 
 pub(super) enum Plan {
     Direct(usize),
+    SmallSpans(smallvec::SmallVec<[CopySpan; 7]>),
     Spans(Vec<CopySpan>),
 }
 
@@ -57,9 +58,60 @@ fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
     true
 }
 
+/// Resolve tiny unordered batches without allocating the general planner's
+/// sorted input, output and heap. At most four uploads can be active, so
+/// a fixed local array can find the latest one without heap operations.
+fn small_spans(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<smallvec::SmallVec<[CopySpan; 7]>> {
+    let mut ranges = [(0, 0, 0, 0); 4];
+    let mut used = 0;
+    for i in 0..n {
+        let c = upload(i);
+        if c.len != 0 {
+            ranges[used] = (c.to, c.at, i, c.at.checked_add(c.len)?);
+            used += 1;
+        }
+    }
+    let ranges = &mut ranges[..used];
+    ranges.sort_unstable();
+    let mut spans = smallvec::SmallVec::<[CopySpan; 7]>::new();
+    for buffer in ranges.chunk_by(|a, b| a.0 == b.0) {
+        let mut next = 0;
+        let mut at = buffer[0].1;
+        loop {
+            while next < buffer.len() && buffer[next].1 <= at {
+                next += 1;
+            }
+            let mut chosen = None;
+            for &(_, _, i, end) in &buffer[..next] {
+                if end > at && chosen.is_none_or(|(previous, _)| i > previous) {
+                    chosen = Some((i, end));
+                }
+            }
+            let boundary = buffer.get(next).map(|range| range.1);
+            let Some((copy, end)) = chosen else {
+                let Some(from) = boundary else { break };
+                at = from;
+                continue;
+            };
+            let to = boundary.map_or(end, |from| from.min(end));
+            if let Some(last) = spans.last_mut()
+                && last.copy == copy && last.to == at
+            {
+                last.to = to;
+            } else {
+                spans.push(CopySpan { copy, from: at, to });
+            }
+            at = to;
+        }
+    }
+    Some(spans)
+}
+
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
     if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
         Plan::Direct(n)
+    } else if n <= 4 && let Some(spans) = small_spans(n, &upload) {
+        Plan::SmallSpans(spans)
     } else {
         Plan::Spans(copy_spans((0..n).map(|i| {
             let c = upload(i);
@@ -72,6 +124,7 @@ impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Direct(n) => *n == 0,
+            Self::SmallSpans(spans) => spans.is_empty(),
             Self::Spans(spans) => spans.is_empty(),
         }
     }
@@ -87,18 +140,24 @@ impl Plan {
                 (0..*n).map(|i| (i, upload(i))),
                 copy,
             ),
-            Self::Spans(spans) => emit(
-                spans.iter().map(|span| {
-                    let mut c = upload(span.copy);
-                    c.offset += span.from - c.at;
-                    c.at = span.from;
-                    c.len = span.to - span.from;
-                    (span.copy, c)
-                }),
-                copy,
-            ),
+            Self::SmallSpans(spans) => emit_spans(spans, upload, copy),
+            Self::Spans(spans) => emit_spans(spans, upload, copy),
         }
     }
+}
+
+fn emit_spans(
+    spans: &[CopySpan],
+    upload: impl Fn(usize) -> Upload,
+    copy: impl FnMut(usize, u64, u64, u64),
+) {
+    emit(spans.iter().map(|span| {
+        let mut c = upload(span.copy);
+        c.offset += span.from - c.at;
+        c.at = span.from;
+        c.len = span.to - span.from;
+        (span.copy, c)
+    }), copy);
 }
 
 fn emit(
@@ -141,6 +200,53 @@ mod tests {
         let mut sent = Vec::new();
         plan.emit(info, |index, at, offset, len| sent.push((index, at, offset, len)));
         assert_eq!(sent, [(0, 0, 0, 8), (2, 8, 8, 4)]);
+    }
+
+    #[test]
+    fn nexus_small_copy_planner_matches_last_writer_across_overlaps_and_buffers() {
+        let mut state = 11u32;
+        let mut bits = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 16
+        };
+        let mut exercised = 0;
+        for _ in 0..4096 {
+            let input: [(usize, u64, u64); 4] = std::array::from_fn(|_| {
+                ((bits() % 3) as usize, u64::from(bits() % 20), u64::from(bits() % 16))
+            });
+            let upload = |index: usize| {
+                let (to, at, len) = input[index];
+                Upload { to, from: index % 2, at, offset: index as u64 * 32, len, class: 0 }
+            };
+            let plan = prepare(input.len(), upload);
+            if let Plan::SmallSpans(ref spans) = plan {
+                exercised += 1;
+                assert!(!spans.spilled());
+                let expected = copy_spans(input.into_iter());
+                let key = |s: &CopySpan| (s.copy, s.from, s.to);
+                assert!(spans.iter().map(key).eq(expected.iter().map(key)));
+                let capture = |plan: Plan| {
+                    let mut out = Vec::new();
+                    plan.emit(upload, |i, at, offset, len| out.push((i, at, offset, len)));
+                    out
+                };
+                assert_eq!(capture(plan), capture(Plan::Spans(expected)));
+            }
+        }
+        assert!(exercised > 1000);
+    }
+
+    #[test]
+    fn nexus_small_copy_planner_fits_the_seven_span_worst_case() {
+        let input = [(0, 0, 8), (0, 1, 1), (0, 3, 1), (0, 5, 1)];
+        let info = |index: usize| {
+            let (to, at, len) = input[index];
+            Upload { to, from: index, at, offset: 0, len, class: 0 }
+        };
+        let Plan::SmallSpans(spans) = prepare(input.len(), info) else { panic!("expected inline plan") };
+        assert_eq!(spans.len(), 7);
+        assert!(!spans.spilled());
+        assert_eq!(spans.iter().map(|s| s.copy).collect::<Vec<_>>(), [0, 1, 0, 2, 0, 3, 0]);
     }
 
     #[test]
