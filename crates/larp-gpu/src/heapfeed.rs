@@ -893,7 +893,9 @@ impl FeedTimer {
 }
 
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    if n != 0 {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -2719,7 +2721,9 @@ fn check() {
         .collect();
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
-        c.fetch_add(v, Ordering::Relaxed);
+        if v != 0 {
+            c.fetch_add(v, Ordering::Relaxed);
+        }
     }
     if bytes > 0 || unread > 0 {
         let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
@@ -3302,7 +3306,9 @@ impl Follow {
 #[cfg(feature = "diagnostics")]
 fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     let add = |at: usize, n: u64| {
-        READS[at].fetch_add(n, Ordering::Relaxed);
+        if n != 0 {
+            READS[at].fetch_add(n, Ordering::Relaxed);
+        }
     };
     let mut feed = feed();
     let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
