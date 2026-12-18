@@ -1373,7 +1373,9 @@ fn build_skip_ranges(
     if out.len() <= 1 {
         return;
     }
-    out.sort_unstable();
+    if !out.is_sorted() {
+        out.sort_unstable();
+    }
     let mut write = 0usize;
     for read in 1..out.len() {
         let (a, b) = out[read];
