@@ -99,7 +99,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "84489667448adc8f620585c604c8ce3a124e623e561048bea47cee5e75f8ed4b",
+        "d180922f4f1f8de04016023a43ef678809411c13a19c2b27c82a4d23e2daf6b2",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -117,6 +117,17 @@ fn translation_inputs() {
         rules,
         "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
     );
+}
+
+#[test]
+fn experimental_translator_does_not_claim_official_verified_profiles() {
+    use larp_shader::emit::key::{SOURCES_DIGEST, manifest};
+    let official = manifest().expect("the original release manifest stays embedded");
+    assert_ne!(official.sources, SOURCES_DIGEST);
+    assert!(!official.profiles.is_empty());
+    for profile in &official.profiles {
+        assert_eq!(official.profile_for(SOURCES_DIGEST, &profile.signature, &profile.settings), None);
+    }
 }
 
 // The private key builders have no single version number. Limit the snapshots
