@@ -3328,11 +3328,13 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         if from >= to {
             continue;
         }
-        let pieces = outside(from, to, cards_own.as_slice());
         let own_index = cards_own.partition_point(|&(_, b)| b <= from);
-        if cards_own.get(own_index).is_some_and(|&(a, _)| a < to) {
+        let remaining = &cards_own[own_index..];
+        if remaining.first().is_some_and(|&(a, _)| a < to) {
             add(reads::OWN, 1);
         }
+        // Reuse the overlap search instead of searching the skipped prefix again.
+        let pieces = outside(from, to, remaining);
         for (a, b) in pieces {
             now.resize(b - a, 0);
             if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a) && !crate::host::read_title(a as *const u8, &mut now) {
