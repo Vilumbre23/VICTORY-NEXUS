@@ -85,8 +85,13 @@ function Initialize-NexusPgo(
     }
     if ($Mode -eq 'Train') {
         if ($Action -eq 'Play' -and (Test-Path -LiteralPath $freeze)) { throw 'This PGO sample is frozen. Use Optimize to compare it without changing the training evidence.' }
+        # Each launch gets a distinct file even if a PID is recycled.
+        # Avoid LLVM's %m online merge: the periodic flush should replace
+        # the same process's cumulative snapshot, not count it repeatedly.
+        $launch = [Guid]::NewGuid().ToString('N')
         return [pscustomobject]@{ mode = $Mode; path = $excluded; hash = 'training'; runtime = '-pgo-train'
-            playEnv = Join-Path $raw 'play-%p-%m.profraw'; prepEnv = Join-Path $excluded 'prepare-%p-%m.profraw' }
+            playEnv = Join-Path $raw "play-$launch-%p.profraw"
+            prepEnv = Join-Path $excluded "prepare-$launch-%p.profraw" }
     }
     if (!(Test-Path -LiteralPath $freeze)) {
         if ($Action -ne 'Prepare') { throw 'Run -Action Prepare -ProfileGuided Optimize first.' }
