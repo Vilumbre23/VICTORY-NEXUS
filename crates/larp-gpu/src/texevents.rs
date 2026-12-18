@@ -3348,6 +3348,37 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     true
 }
 
+// Common small texture batches can deduplicate addresses and descriptor
+// slots without allocating hash tables under the registry lock. Spill only
+// on the ninth distinct key; duplicates do not consume the inline budget.
+#[derive(Default)]
+struct DrainSeen {
+    inline: [u64; 8],
+    len: usize,
+    spilled: Option<crate::host::FastSet<u64>>,
+}
+
+impl DrainSeen {
+    fn insert(&mut self, key: u64) -> bool {
+        if let Some(seen) = &mut self.spilled {
+            return seen.insert(key);
+        }
+        if self.inline[..self.len].contains(&key) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = key;
+            self.len += 1;
+            return true;
+        }
+        let mut seen = crate::host::FastSet::with_capacity_and_hasher(16, Default::default());
+        seen.extend(self.inline.iter().copied());
+        let inserted = seen.insert(key);
+        self.spilled = Some(seen);
+        inserted
+    }
+}
+
 /// Collects every distinct title slot showing a texture at any of `addresses`,
 /// preserving first-seen order without repeating duplicate addresses or slots
 /// (larpcity/larp#5399).
@@ -3355,8 +3386,8 @@ fn collect_slots_showing<T>(
     addresses: &[u64],
     by_address: &BTreeMap<u64, Vec<(u64, T)>>,
 ) -> Vec<u64> {
-    let mut seen_addrs = crate::host::FastSet::default();
-    let mut seen_slots = crate::host::FastSet::default();
+    let mut seen_addrs = DrainSeen::default();
+    let mut seen_slots = DrainSeen::default();
     let mut out = Vec::new();
     for &address in addresses {
         if !seen_addrs.insert(address) {
@@ -4468,7 +4499,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
-            let unread: Vec<_> = q.uploads.iter()
+            let unread: smallvec::SmallVec<[_; 8]> = q.uploads.iter()
                 .filter(|p| p.late.state().pending())
                 .map(|p| p.late.clone())
                 .collect();
@@ -6438,7 +6469,46 @@ mod registry_tests {
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
-    use super::{collect_slots_showing, distinct_handles};
+    use super::{DrainSeen, collect_slots_showing, distinct_handles};
+
+    #[test]
+    fn nexus_drain_seen_preserves_duplicates_across_inline_and_spill() {
+        let mut seen = DrainSeen::default();
+        for key in 0..8 {
+            assert!(seen.insert(key));
+            assert!(!seen.insert(key));
+        }
+        assert!(seen.spilled.is_none());
+        assert!(seen.insert(u64::MAX));
+        assert!(seen.spilled.is_some());
+        for key in 0..8 {
+            assert!(!seen.insert(key));
+        }
+        assert!(!seen.insert(u64::MAX));
+        for key in 8..128 {
+            assert!(seen.insert(key));
+            assert!(!seen.insert(key));
+        }
+        assert_eq!(seen.spilled.as_ref().unwrap().len(), 129);
+    }
+
+    #[test]
+    fn nexus_slots_showing_matches_first_seen_order_after_both_sets_spill() {
+        let mut by_address = BTreeMap::new();
+        for address in 0..32u64 {
+            by_address.insert(address, vec![(address, ()), (address + 1, ()), (0, ())]);
+        }
+        let addresses: Vec<u64> = (0..32).rev().chain(0..32).collect();
+        let mut expected = Vec::new();
+        for address in &addresses {
+            for &(slot, _) in &by_address[address] {
+                if !expected.contains(&slot) {
+                    expected.push(slot);
+                }
+            }
+        }
+        assert_eq!(collect_slots_showing(&addresses, &by_address), expected);
+    }
 
     #[test]
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
