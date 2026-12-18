@@ -1,6 +1,7 @@
 """Read-only performance regression summary. Python 3.9+, no dependencies.
 
 Usage: py -3 scripts/nexus-perf-check.py baseline.log [candidate.log]
+         py -3 scripts/nexus-perf-check.py --evidence baseline.log candidate.log
          py -3 scripts/nexus-perf-check.py --self-test
 Window samples are unweighted; percentile summaries are not pooled frame
 percentiles. The draw threshold is a workload proxy, not a scene identifier.
@@ -11,15 +12,19 @@ The legacy aggregate drop metric is retained; individual counters are also
 reported so the producer-specific meaning can be checked separately.
 """
 import argparse
+import hashlib
+import io
 import json
 import math
 import re
 import statistics
 import unittest
+from pathlib import Path
 
 WINDOW = re.compile(r"([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) ms preparing:.*?\), (\d+) draws/frame; dropped per frame: (\d+) without a host pipeline \((\d+) being made\), (\d+) indirect executions")
 PACING = re.compile(r"times between presents over (\d+) frames: shortest [\d.]+ ms, median ([\d.]+), 95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+);")
 TOTAL = re.compile(r"\btotal interval (\d+) us\b")
+BUILD = re.compile(r"VODKA-BUILD-ID:([0-9a-zA-Z._-]{1,128});")
 NUMBER = re.compile(r"\b(\w+)=([\d.]+)(?=\s|$)")
 PHASES = (
     "dt_ms", "prep_ms", "before_steps_ms", "steps_ms", "upload_ms",
@@ -138,6 +143,25 @@ def summarize(lines, min_draws=1000):
     }
 
 
+def summarize_evidence(stream, min_draws):
+    """Hash original bytes while parsing; record only build IDs and size."""
+    digest = hashlib.sha256()
+    build_ids = set()
+    size = 0
+
+    def decoded_lines():
+        nonlocal size
+        for raw in stream:
+            digest.update(raw)
+            size += len(raw)
+            line = raw.decode("utf-8", errors="replace")
+            build_ids.update(BUILD.findall(line))
+            yield line
+
+    summary = summarize(decoded_lines(), min_draws)
+    return {**summary, "evidence": {"sha256": digest.hexdigest(), "bytes": size, "build_ids": sorted(build_ids)}}
+
+
 class RegressionTests(unittest.TestCase):
     def test_workload_filter_and_pacing(self):
         prefix = "2026-12-18T12:00:00.000Z INFO larp_gpu::host: "
@@ -221,6 +245,16 @@ class RegressionTests(unittest.TestCase):
         )
         self.assertIsNone(summarize([prefix + legacy])["hitch_phase_medians_ms"]["copy_send_ms"])
 
+    def test_evidence_hashes_raw_bytes_and_records_distinct_builds(self):
+        raw = b'VODKA-BUILD-ID:abc-123;\r\nVODKA-BUILD-ID:abc-123;\nVODKA-BUILD-ID:def; \xff'
+        result = summarize_evidence(io.BytesIO(raw), 1000)
+        self.assertEqual(result["evidence"], {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "build_ids": ["abc-123", "def"],
+        })
+        self.assertEqual(result["windows"], 0)
+
     def test_invariants(self):
         prefix = "INFO larp_gpu::host::sendprep: must be zero: "
         result = summarize([prefix + "order_violations=0 sent_with_unsent_dependency=1", prefix + "order_violations=2 sent_with_unsent_dependency=0"])
@@ -232,6 +266,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", nargs="*")
     parser.add_argument("--min-draws", type=int, default=1000)
+    parser.add_argument("--evidence", action="store_true", help="include source SHA-256, size and runtime build IDs")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -239,8 +274,13 @@ def main():
     if not args.logs or args.min_draws < 1:
         parser.error("provide at least one log and a positive --min-draws")
     for name in args.logs:
-        with open(name, encoding="utf-8", errors="replace") as stream:
-            print(json.dumps({"log": name, **summarize(stream, args.min_draws)}, indent=2, allow_nan=False))
+        if args.evidence:
+            with open(name, "rb") as stream:
+                result = {"log": Path(name).name, **summarize_evidence(stream, args.min_draws)}
+        else:
+            with open(name, encoding="utf-8", errors="replace") as stream:
+                result = {"log": name, **summarize(stream, args.min_draws)}
+        print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 
 
