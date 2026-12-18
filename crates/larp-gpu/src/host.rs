@@ -19968,10 +19968,26 @@ fn unique_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
 ) -> Vec<T> {
-    let mut seen = FastSet::default();
+    let mut inline = smallvec::SmallVec::<[usize; 8]>::new();
+    let mut seen = None::<FastSet<usize>>;
     let mut unique = Vec::new();
     for buffer in buffers {
-        if seen.insert(key_of(&buffer)) {
+        let key = key_of(&buffer);
+        let fresh = if let Some(seen) = seen.as_mut() {
+            seen.insert(key)
+        } else if inline.contains(&key) {
+            false
+        } else if inline.len() < 8 {
+            inline.push(key);
+            true
+        } else {
+            let mut keys = FastSet::default();
+            keys.extend(inline.iter().copied());
+            keys.insert(key);
+            seen = Some(keys);
+            true
+        };
+        if fresh {
             unique.push(buffer);
         }
     }
@@ -20047,6 +20063,10 @@ mod mips_retire_batch_tests {
         let later_hold = Buf { ptr: arena_a.ptr, bytes: 1 };
         assert_eq!(unique_buffers_by_key([arena_a, later_hold], |b| b.ptr), vec![arena_a]);
         assert!(unique_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr).is_empty());
+        for n in 0..=32 {
+            let input: Vec<_> = (0..n).chain(0..n).collect();
+            assert_eq!(unique_buffers_by_key(input, |b| *b), (0..n).collect::<Vec<_>>());
+        }
     }
 }
 
