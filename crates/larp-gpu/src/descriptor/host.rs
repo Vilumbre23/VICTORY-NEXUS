@@ -2642,6 +2642,11 @@ impl HostHeap {
         self.make_from(index, handle, by, false, None).recorded_view()
     }
 
+    /// Parallel per-slot creation needs striped locks and no Radeon holds.
+    pub(crate) fn heap_helpers_supported(&self) -> bool {
+        matches!(&self.made, crate::renderopt::Made::Striped(_)) && !self.radeon_descriptor_holds
+    }
+
     /// Report the hold under the same slot lock that judged the record.
     /// A second check after unlocking could race the return to the pool.
     pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Mirrored {

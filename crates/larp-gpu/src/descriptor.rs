@@ -119,6 +119,11 @@ impl Heap {
             .as_deref()
     }
 
+    /// Keeps the already-created host heap for a joined helper job.
+    pub(crate) fn host_for_heap_helpers(&self) -> Option<std::sync::Arc<host::HostHeap>> {
+        self.host.get()?.as_ref().cloned()
+    }
+
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);

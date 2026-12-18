@@ -2059,8 +2059,9 @@ const HITCH_PRESENT_PATH: usize = 20;
 const HITCH_PRESENTER_LOCK: usize = 21;
 const HITCH_SWAP_RESIZE: usize = 22;
 const HITCH_DLSS_NR: usize = 23;
-static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_DLSS_NR + 1] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_DLSS_NR + 1];
+pub(crate) const HITCH_HEAP_PASS: usize = 24;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_HEAP_PASS + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_HEAP_PASS + 1];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -17837,6 +17838,7 @@ impl Meter {
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
+                    heap_pass_ms = format_args!("{:.1}", h_us[HITCH_HEAP_PASS] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
                     copies_ms = format_args!("{:.1}", copies[0] as f64 / 1e3),
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),

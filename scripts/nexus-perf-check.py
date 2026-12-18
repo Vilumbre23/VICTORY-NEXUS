@@ -33,7 +33,7 @@ PHASES = (
     "texture_send_ms", "copy_send_ms", "card_before_ms", "close_lists_ms",
     "thin_wait_ms", "thin_external_ms", "heapfeed_ms", "gpu_wait_ms", "pso_wait_ms",
     "copies_ms", "copyback_ms", "present_ms", "present_path_ms",
-    "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms", "dlssfg_ms",
+    "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms", "dlssfg_ms", "heap_pass_ms",
     "pre_prep_ms", "submit_lock_ms", "settle_ms", "reflex_ms", "frame_wait_ms",
 )
 
@@ -262,6 +262,15 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual([phases[k] for k in ("present_ms", "present_path_ms",
                          "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms")],
                          [2, 900, 4, 20, 812])
+
+    def test_heap_pass_is_independent_of_heapfeed_and_legacy_logs(self):
+        p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        old = p + "dt_ms=140 draws=3000 heapfeed_ms=1"
+        new = p + "dt_ms=1100 draws=3000 heapfeed_ms=3 heap_pass_ms=900"
+        self.assertIsNone(summarize([old])["hitch_phase_medians_ms"]["heap_pass_ms"])
+        phases = summarize([old, new])["hitch_phase_medians_ms"]
+        self.assertEqual(phases["heap_pass_ms"], 900)
+        self.assertEqual(phases["heapfeed_ms"], 2)
 
     def test_external_thin_wait_is_separate_from_submission_wait(self):
         p = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "

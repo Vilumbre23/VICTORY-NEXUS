@@ -257,6 +257,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DISABLE_ECOQOS",
     "LARP_PROMOTED_STAGE_CACHE",
     "LARP_HEAP_PASS_DEFER_WAIT",
+    "LARP_HEAP_PASS_HELPERS",
     "LARP_ENTRY_BUSY_DIRECT",
     "LARP_TEXEVENT_THREADS",
     "LARP_XMA_SIMD",
@@ -993,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn view_stripes_only_changes_runtime_locking() {
+    fn nexus_view_stripes_and_heap_helpers_only_change_runtime_locking() {
         let base = parts();
         let with = |key: &str, value: &str| {
             let mut changed = base.clone();
@@ -1005,6 +1006,8 @@ mod tests {
         assert_eq!(with("LARP_VIEW_STRIPES", "1"), absent);
         assert_eq!(with("Larp_View_Stripes", "1"), absent);
         assert_ne!(with("LARP_VIEW_STRIPES_EXTRA", "1"), absent);
+        assert_eq!(with("LARP_HEAP_PASS_HELPERS", "1"), absent);
+        assert_ne!(with("LARP_HEAP_PASS_HELPERS_EXTRA", "1"), absent);
     }
 
     #[test]

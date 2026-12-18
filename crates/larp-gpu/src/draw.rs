@@ -7482,6 +7482,22 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Warm only named slots before the ordered pass; diagnostic sweep
+        // slots must still be inspected before being remade.
+        #[cfg(feature = "diagnostics")]
+        let named_slots = &slots[..named];
+        #[cfg(not(feature = "diagnostics"))]
+        let named_slots = &slots[..];
+        if alive && named_slots.len() >= crate::heappass::MIN_SLOTS
+            && crate::heappass::enabled() && host.heap_helpers_supported()
+            && let Some(owned) = heap.host_for_heap_helpers()
+        {
+            let _zone = larp_tracy::zone_fine!("draw: heap pass premake");
+            let work = named_slots.iter().filter_map(|&i| heap.handle(i).map(|h| (i, h))).collect();
+            crate::heappass::premake(work, move |i, h| {
+                let _ = owned.mirror_for_heap_pass(i, h);
+            });
+        }
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -7603,7 +7619,9 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let elapsed = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(elapsed, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, elapsed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
