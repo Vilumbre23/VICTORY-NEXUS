@@ -3620,7 +3620,10 @@ fn lie(queued: &[Queued], chunks: &[Piece]) {
         reach = Some(q);
     }
     for (sum, n) in LIE.iter().zip(counts) {
-        sum.fetch_add(n, Ordering::Relaxed);
+        // A zero contribution does not change the accumulated statistic.
+        if n != 0 {
+            sum.fetch_add(n, Ordering::Relaxed);
+        }
     }
 }
 
