@@ -390,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn nexus_lpt_matches_reference_across_limits() {
+        for count in 0..=128usize {
+            let tasks: Vec<_> = (0..count)
+                .map(|j| (j + 100, ((j * 17 % 11) * 600) as u32, j as u8))
+                .collect();
+            for limit in 0..=count + 1 {
+                for mode in [LptMode::Dynamic, LptMode::All, LptMode::TopN(8), LptMode::Off] {
+                    let mut indices: Vec<_> = (0..count).filter(|&j| match mode {
+                        LptMode::Off => false,
+                        LptMode::TopN(_) => tasks[j].1 > 0,
+                        _ => tasks[j].1 >= LPT_HEAVY_US,
+                    }).collect();
+                    indices.sort_by_key(|&j| (std::cmp::Reverse(tasks[j].1), j));
+                    indices.truncate(limit);
+                    let mut expected: Vec<_> = indices.iter().map(|&j| tasks[j].0).collect();
+                    expected.extend((0..count).filter(|j| !indices.contains(j)).map(|j| tasks[j].0));
+                    let mut out = [0usize; 128];
+                    assert_eq!(lpt_schedule_wave(&tasks, mode, limit, &mut out), indices.len());
+                    assert_eq!(&out[..count], expected.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ema_timing_update_and_cold_start_weight_fallback() {
         // Cold start seeds directly with clamped sample.
         assert_eq!(ema_blend(0, 6_400), 6_400);
@@ -2013,6 +2038,12 @@ fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
 fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, out: &mut [usize]) -> usize {
     let count = tasks.len();
     debug_assert!(count <= 128 && out.len() >= count);
+    if limit == 0 {
+        for (slot, task) in out.iter_mut().zip(tasks) {
+            *slot = task.0;
+        }
+        return 0;
+    }
     match mode {
         LptMode::Off => {
             for j in 0..count {
