@@ -2379,103 +2379,106 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let pinned = carried.min(bounded);
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
-                let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
-                let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
-                let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-                let mut dep_total = 0u32;
-                let mut dep_ready = 0u32;
-                let mut dep_neg = 0u32;
-                let mut dep_zero = 0u32;
-                let mut dep_pos = 0u32;
-                for j in 0..count {
-                    let ptr = ring.add((read_idx + 1 + j) % 128).read();
-                    let weight: u32 = if ptr != 0 {
-                        let phase = (ptr as *const usize).read();
-                        if phase != 0 {
-                            let dep_sem = (phase as *const usize).read();
-                            let is_ready = if dep_sem == 0 {
-                                true
-                            } else {
-                                dep_total += 1;
-                                let sem_val = (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire);
-                                if sem_val < 0 {
-                                    dep_neg += 1;
-                                    dep_ready += 1;
-                                    allow_dep
-                                } else if sem_val == 0 {
-                                    dep_zero += 1;
-                                    false
+                // Without hoist credit or lighting ordering, the existing FIFO is final.
+                if count != 0 && (limit != 0 || order.is_some()) {
+                    let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                    let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
+                    let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+                    let mut dep_total = 0u32;
+                    let mut dep_ready = 0u32;
+                    let mut dep_neg = 0u32;
+                    let mut dep_zero = 0u32;
+                    let mut dep_pos = 0u32;
+                    for j in 0..count {
+                        let ptr = ring.add((read_idx + 1 + j) % 128).read();
+                        let weight: u32 = if ptr != 0 {
+                            let phase = (ptr as *const usize).read();
+                            if phase != 0 {
+                                let dep_sem = (phase as *const usize).read();
+                                let is_ready = if dep_sem == 0 {
+                                    true
                                 } else {
-                                    dep_pos += 1;
-                                    false
-                                }
-                            };
-                            if is_ready {
-                                let fn_ptr = ((phase + 0x08) as *const usize).read();
-                                let pid = ((phase + 0x1C) as *const u32).read();
-                                if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
-                                    0
-                                } else {
-                                    let ema = if use_ema {
-                                        let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
-                                        LPT_EMA_US[slot].load(Ordering::Relaxed)
+                                    dep_total += 1;
+                                    let sem_val = (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire);
+                                    if sem_val < 0 {
+                                        dep_neg += 1;
+                                        dep_ready += 1;
+                                        allow_dep
+                                    } else if sem_val == 0 {
+                                        dep_zero += 1;
+                                        false
                                     } else {
+                                        dep_pos += 1;
+                                        false
+                                    }
+                                };
+                                if is_ready {
+                                    let fn_ptr = ((phase + 0x08) as *const usize).read();
+                                    let pid = ((phase + 0x1C) as *const u32).read();
+                                    if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
                                         0
-                                    };
-                                    let fn_rva = fn_ptr.wrapping_sub(base);
-                                    lpt_resolve_weight(
-                                        ema,
-                                        phase_seed_kind(phase),
-                                        split_3way,
-                                        split_4way,
-                                        p11_split,
-                                        pid,
-                                        fn_rva,
-                                    )
+                                    } else {
+                                        let ema = if use_ema {
+                                            let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
+                                            LPT_EMA_US[slot].load(Ordering::Relaxed)
+                                        } else {
+                                            0
+                                        };
+                                        let fn_rva = fn_ptr.wrapping_sub(base);
+                                        lpt_resolve_weight(
+                                            ema,
+                                            phase_seed_kind(phase),
+                                            split_3way,
+                                            split_4way,
+                                            p11_split,
+                                            pid,
+                                            fn_rva,
+                                        )
+                                    }
+                                } else {
+                                    0
                                 }
                             } else {
                                 0
                             }
                         } else {
                             0
-                        }
-                    } else {
-                        0
-                    };
-                    tasks[j] = (ptr, weight, j as u8);
-                }
-                static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
-                if dep_total > 0 {
-                    let n = DEP_LOG_N.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n == 5 || n == 200 || n == 2000 {
-                        tracing::info!(
-                            "subrender LPT dep_sem stats (wave {n}): count={count} dep_total={dep_total} neg={dep_neg} zero={dep_zero} pos={dep_pos} ready={dep_ready} p11_split={p11_split} mode={dep_mode_name} dyn_hoists={} unready_skips={}",
-                            DYN_HOIST_COUNT.load(Ordering::Relaxed),
-                            DYN_UNREADY_SKIP.load(Ordering::Relaxed),
-                        );
+                        };
+                        tasks[j] = (ptr, weight, j as u8);
                     }
-                }
+                    static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
+                    if dep_total > 0 {
+                        let n = DEP_LOG_N.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n == 5 || n == 200 || n == 2000 {
+                            tracing::info!(
+                                "subrender LPT dep_sem stats (wave {n}): count={count} dep_total={dep_total} neg={dep_neg} zero={dep_zero} pos={dep_pos} ready={dep_ready} p11_split={p11_split} mode={dep_mode_name} dyn_hoists={} unready_skips={}",
+                                DYN_HOIST_COUNT.load(Ordering::Relaxed),
+                                DYN_UNREADY_SKIP.load(Ordering::Relaxed),
+                            );
+                        }
+                    }
 
-                let mut out: [usize; 128] = [0; 128];
-                let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
+                    let mut out: [usize; 128] = [0; 128];
+                    let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
-                let lighting_reorder = order.is_some();
-                if let Some(order) = order {
-                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
-                        (task, (task as *const usize).read())
-                    });
-                    order.order_wave(&mut out[..count], ready);
-                }
-                grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
+                    let lighting_reorder = order.is_some();
+                    if let Some(order) = order {
+                        let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
+                            (task, (task as *const usize).read())
+                        });
+                        order.order_wave(&mut out[..count], ready);
+                    }
+                    grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
-                // No hoists and no lighting reorder means the ring is already FIFO.
-                // Avoid rewriting shared queue slots while holding the queue mutex.
-                if initial != 0 || lighting_reorder {
-                    for j in 0..count {
-                        if out[j] != tasks[j].0 {
-                            ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    // No hoists and no lighting reorder means the ring is already FIFO.
+                    // Avoid rewriting shared queue slots while holding the queue mutex.
+                    if initial != 0 || lighting_reorder {
+                        for j in 0..count {
+                            if out[j] != tasks[j].0 {
+                                ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                            }
                         }
                     }
                 }
