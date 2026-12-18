@@ -3847,7 +3847,6 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
 /// handle lives and when it lies inside one of the chunks and the arena;
 /// the thread's notes go here whatever they were.
 pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const SMALL: usize = 4096;
     let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
     if notes.is_empty() {
         return Vec::new();
@@ -3858,6 +3857,7 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
             .map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some())))
             .collect()
     });
+    let coverage = ChunkCoverage::new(chunks, notes.len());
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3865,31 +3865,118 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
             add(OUTSIDE_BYTES, len as u64);
             continue;
         }
-        if !live || !chunks.iter().any(|&(c, n)| at >= c && at + len <= c + n) {
+        if !live || !coverage.contains(at, len) {
             add(NOTES_UNUSED, 1);
             continue;
         }
+        // contains checked at + len.
         ranges.push((at, at + len));
     }
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    let shared = keep_whole_pages(&mut ranges);
+    add(SHARED_BYTES, shared as u64);
+    ranges
+}
+
+/// Index dense placements only, and only once a live arena note needs it.
+/// Prefix ends prove containment by a single chunk, unlike joining ranges.
+struct ChunkCoverage<'a> {
+    chunks: &'a [(usize, usize)],
+    dense: bool,
+    prefix_ends: std::cell::OnceCell<Vec<(usize, usize)>>,
+}
+
+impl<'a> ChunkCoverage<'a> {
+    fn new(chunks: &'a [(usize, usize)], notes: usize) -> Self {
+        Self {
+            chunks,
+            dense: chunks.len() >= 32 && notes >= 32,
+            prefix_ends: std::cell::OnceCell::new(),
         }
     }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    add(SHARED_BYTES, (noted - given) as u64);
-    pages
+
+    fn contains(&self, at: usize, len: usize) -> bool {
+        let Some(end) = at.checked_add(len) else { return false };
+        if !self.dense {
+            return self.chunks.iter().any(|&(start, size)| {
+                start <= at && start.checked_add(size).is_some_and(|limit| end <= limit)
+            });
+        }
+        let prefix = self.prefix_ends.get_or_init(|| {
+            let mut prefix: Vec<_> = self.chunks.iter().filter_map(|&(start, size)| {
+                start.checked_add(size).map(|limit| (start, limit))
+            }).collect();
+            prefix.sort_unstable_by_key(|&(start, _)| start);
+            let mut limit = 0;
+            for (_, end) in &mut prefix {
+                limit = limit.max(*end);
+                *end = limit;
+            }
+            prefix
+        });
+        let count = prefix.partition_point(|&(start, _)| start <= at);
+        count > 0 && end <= prefix[count - 1].1
+    }
+}
+
+/// Merge and align in the original allocation. Round only after merging
+/// contiguous bytes; a gap smaller than one page must still prevent discard.
+fn keep_whole_pages(ranges: &mut Vec<(usize, usize)>) -> usize {
+    const PAGE: usize = 4096;
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    let mut shared = 0;
+    ranges.retain_mut(|(a, b)| {
+        shared += *b - *a;
+        let Some(start) = a.checked_next_multiple_of(PAGE) else { return false };
+        let end = *b / PAGE * PAGE;
+        if start >= end {
+            return false;
+        }
+        shared -= end - start;
+        (*a, *b) = (start, end);
+        true
+    });
+    shared
+}
+
+#[cfg(test)]
+mod streamed_page_tests {
+    use super::{ChunkCoverage, keep_whole_pages};
+
+    #[test]
+    fn nexus_dense_placement_coverage_matches_single_chunk_scan() {
+        let mut chunks: Vec<_> = (0..40).rev().map(|i| (i * 16 + 8, 16)).collect();
+        chunks.extend([(0, 31), (40, 2), (usize::MAX - 8, 16)]);
+        let dense = ChunkCoverage::new(&chunks, 48);
+        let scan = ChunkCoverage::new(&chunks, 1);
+        assert!(dense.prefix_ends.get().is_none());
+        for start in 0..650 {
+            for len in 0..40 {
+                assert_eq!(dense.contains(start, len), scan.contains(start, len), "{start}+{len}");
+            }
+        }
+        assert!(dense.contains(12, 18));
+        assert!(!dense.contains(12, 20)); // Covered only by crossing into another chunk.
+        assert!(!dense.contains(usize::MAX - 3, 2)); // Reject an invalid chunk end.
+        assert!(!dense.contains(usize::MAX - 1, 2)); // Reject an invalid note end.
+    }
+
+    #[test]
+    fn nexus_placed_pages_merge_before_alignment_and_keep_gaps() {
+        let mut ranges = vec![(4096, 6000), (0, 2000), (2000, 4096),
+            (6001, 8192), (8192, 12288), (8200, 8500),
+            (usize::MAX - 7, usize::MAX)];
+        let allocation = ranges.as_ptr();
+        assert_eq!(keep_whole_pages(&mut ranges), 4095 + 7);
+        assert_eq!(ranges, [(0, 4096), (8192, 12288)]);
+        assert_eq!(ranges.as_ptr(), allocation);
+    }
 }
 
 /// Bytes of loaded textures' pages given up since the start ([`given_up`]),

@@ -323,8 +323,43 @@ struct Plan {
 struct PlanScratch {
     free: Vec<Summary>,
     seen: super::FastSet<This>,
+    flights: FlightWrites,
+}
+
+#[derive(Default)]
+struct FlightWrites {
+    version: Option<u64>,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
+    owners: super::OwnerCache,
+}
+
+impl FlightWrites {
+    fn refresh(&mut self, version: u64, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+        if self.version == Some(version) {
+            return;
+        }
+        self.written.clear();
+        self.by_copy.clear();
+        let _ = self.owners.take();
+        self.written.extend_from_slice(written);
+        self.by_copy.extend_from_slice(by_copy);
+        self.version = Some(version);
+    }
+
+    fn trim(&mut self) {
+        use super::Reuse;
+        // Match the submission snapshot's retention limit. Never retain an
+        // owner index when its backing ranges are no longer cached.
+        if self.written.capacity() > super::KEEP_BYTES / std::mem::size_of::<(usize, usize)>()
+            || self.by_copy.capacity() > super::KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>()
+        {
+            self.version = None;
+            self.written.reuse();
+            self.by_copy.reuse();
+            let _ = self.owners.take();
+        }
+    }
 }
 
 #[cfg(any(test, not(feature = "diagnostics")))]
@@ -349,8 +384,7 @@ impl PlanScratch {
     fn clear(&mut self) {
         use super::Reuse;
         self.seen.reuse();
-        self.written.reuse();
-        self.by_copy.reuse();
+        self.flights.trim();
     }
 }
 
@@ -401,7 +435,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
 }
 
 fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
-    let PlanScratch { seen, written, by_copy, free } = scratch;
+    let PlanScratch { seen, flights, free } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan {
@@ -416,13 +450,14 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     let counts = hosts.iter().map(|(parts, _)| parts.len()).collect();
     {
         let line = super::line();
-        written.extend_from_slice(&line.written);
-        by_copy.extend_from_slice(&line.by_copy);
+        // Validate the generation under LINE, then release it before any
+        // deferred-list inspection or construction of the lazy owner index.
+        flights.refresh(line.write_version, &line.written, &line.by_copy);
     }
-    let index = super::CopyRangeIndex::new(by_copy);
+    let index = super::CopyRangeIndex::cached(&flights.by_copy, &flights.owners);
     let mut textures = TextureWrites::new();
     let sums: smallvec::SmallVec<[Summary; 8]> = hosts.iter().map(|(parts, setup_sync)| {
-        let mut summary = summary(free.pop().unwrap_or_default(), parts, Some((written, &index)), &mut textures);
+        let mut summary = summary(free.pop().unwrap_or_default(), parts, Some((&flights.written, &index)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= *setup_sync;
@@ -921,17 +956,60 @@ mod tests {
     }
 
     #[test]
-    fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
+    fn nexus_planner_reuses_storage_without_carrying_title_lists() {
         let mut scratch = PlanScratch::default();
         let list: This = std::ptr::dangling();
         assert_eq!(plan_in(&[list, list], 512, &mut scratch).cuts, Cuts::Fallback);
-        scratch.written.push((10, 20));
-        scratch.by_copy.push((1, 10, 20));
-        let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
+        let capacity = scratch.seen.capacity();
         scratch.clear();
-        assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
-        assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
+        assert!(scratch.seen.is_empty());
+        assert_eq!(capacity, scratch.seen.capacity());
         assert!(scratch.seen.insert(list));
+    }
+
+    #[test]
+    fn nexus_planner_reuses_flight_index_only_for_the_same_generation() {
+        let mut scratch = PlanScratch::default();
+        let ranges: Vec<_> = (0..40).map(|i| (i + 1, i * 4, i * 4 + 4)).collect();
+        scratch.flights.refresh(1, &[(0, 160)], &ranges);
+        let range_index = |flights: &FlightWrites| {
+            super::super::CopyRangeIndex::cached(&flights.by_copy, &flights.owners).single_owner(4, 8)
+        };
+        assert_eq!(range_index(&scratch.flights), Some(2));
+        let sorted = scratch.flights.owners.get().unwrap().0.as_ptr();
+        scratch.clear();
+        scratch.flights.refresh(1, &[(0, 160)], &ranges);
+        assert_eq!(scratch.flights.owners.get().unwrap().0.as_ptr(), sorted);
+        assert_eq!(range_index(&scratch.flights), Some(2));
+
+        // Same addresses and extent, but a different owner.
+        let mut next = ranges;
+        next[1].0 = 99;
+        scratch.flights.refresh(2, &[(0, 160)], &next);
+        assert!(scratch.flights.owners.get().is_none());
+        assert_eq!(range_index(&scratch.flights), Some(99));
+
+        // Landing the last flight must remove both the ranges and the index.
+        scratch.flights.refresh(3, &[], &[]);
+        assert!(scratch.flights.written.is_empty());
+        assert!(scratch.flights.by_copy.is_empty());
+        assert!(scratch.flights.owners.get().is_none());
+        assert_eq!(range_index(&scratch.flights), None);
+    }
+
+    #[test]
+    fn nexus_planner_drops_oversize_flight_cache_and_reloads_it_at_the_same_generation() {
+        let mut flights = FlightWrites::default();
+        let n = super::super::KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>() + 1;
+        let ranges: Vec<_> = (0..n).map(|i| (i + 1, i * 4, i * 4 + 4)).collect();
+        flights.refresh(9, &[(0, n * 4)], &ranges);
+        let index = super::super::CopyRangeIndex::cached(&flights.by_copy, &flights.owners);
+        assert_eq!(index.single_owner(4, 8), Some(2));
+        flights.trim();
+        assert_eq!(flights.version, None);
+        assert!(flights.owners.get().is_none() && flights.by_copy.is_empty());
+        flights.refresh(9, &[(0, n * 4)], &ranges);
+        assert_eq!(flights.by_copy.len(), n);
     }
 
     #[test]
