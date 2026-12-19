@@ -57,3 +57,54 @@ try {
     [Environment]::SetEnvironmentVariable('LARP_BORDERLESS_COMPOSED', $previousComposed, 'Process')
 }
 Write-Host 'NEXUS composed borderless opt-in and default profile passed.'
+
+$recovery = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -like '$RecoverPresent*'
+}, $true)
+if ($recovery.Count -ne 2) { throw 'Expected one recovery guard and one opt-in block.' }
+$guard = [scriptblock]::Create($recovery[0].Extent.Text)
+$apply = [scriptblock]::Create($recovery[1].Extent.Text)
+$RecoverPresent = $true
+foreach ($case in @(
+    @{ Action = 'Prepare'; Online = $false; Profile = 'Off'; Composed = $false },
+    @{ Action = 'Play'; Online = $true; Profile = 'Off'; Composed = $false },
+    @{ Action = 'Play'; Online = $false; Profile = 'Optimize'; Composed = $false },
+    @{ Action = 'Play'; Online = $false; Profile = 'Off'; Composed = $true }
+)) {
+    $Action = $case.Action
+    $Online = $case.Online
+    $ProfileGuided = $case.Profile
+    $ComposedBorderless = $case.Composed
+    $blocked = $false
+    try { . $guard } catch {
+        if ($_.Exception.Message -notlike 'RecoverPresent is offline Play-only*') { throw }
+        $blocked = $true
+    }
+    if (!$blocked) { throw 'Unexpectedly accepted an incompatible recovery profile.' }
+}
+$Action = 'Play'
+$Online = $false
+$ProfileGuided = 'Off'
+$ComposedBorderless = $false
+$previousRecovery = [Environment]::GetEnvironmentVariable('LARP_NEXUS_PRESENT_RECOVERY', 'Process')
+try {
+    $env:LARP_NEXUS_PRESENT_RECOVERY = 'unchanged'
+    $runLabel = 'vice-reflex-off-crowd'
+    $RecoverPresent = $false
+    . $guard
+    . $apply
+    if ($runLabel -ne 'vice-reflex-off-crowd' -or $env:LARP_NEXUS_PRESENT_RECOVERY -ne 'unchanged') {
+        throw 'Display recovery unexpectedly changed the baseline.'
+    }
+    $RecoverPresent = $true
+    . $guard
+    . $apply
+    if ($runLabel -ne 'vice-reflex-off-crowd-present-recovery' -or $env:LARP_NEXUS_PRESENT_RECOVERY -ne '1') {
+        throw 'Incorrect Present recovery profile.'
+    }
+} finally {
+    [Environment]::SetEnvironmentVariable('LARP_NEXUS_PRESENT_RECOVERY', $previousRecovery, 'Process')
+}
+Write-Host 'NEXUS Present recovery opt-in, compatibility and default profile passed.'

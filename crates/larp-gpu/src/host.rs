@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod present_fallback;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -17591,6 +17592,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    present_fallback: present_fallback::PresentFallback,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -18678,6 +18680,23 @@ impl Host {
                         "NEXUS slow DXGI Present returned"
                     );
                 }
+                let hwnd = p.hwnd;
+                if p.present_fallback.after_present(
+                    present_elapsed,
+                    || result.0 == 0
+                        && !hwnd.0.is_null()
+                        && !xefg
+                        && !crate::streamline::active()
+                        && !on_wine()
+                        && !crate::pipeline::startup_active()
+                        && matches!(std::env::var("LARP_NEXUS_PRESENT_RECOVERY").as_deref(), Ok("1")),
+                    || PostMessageW(
+                        Some(hwnd), WM_APP_BORDERLESS, WPARAM(RECOVER_WINDOWED), LPARAM(0),
+                    ).is_ok(),
+                ) {
+                    tracing::warn!(frame, ms = present_elapsed.as_millis() as u64,
+                        "NEXUS slow Present: requested windowed recovery");
+                }
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -18850,6 +18869,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                present_fallback: present_fallback::PresentFallback::default(),
             })
         }
     }
@@ -20231,6 +20251,20 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == RECOVER_WINDOWED {
+            let was_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner())
+                .as_ref().is_some_and(|w| w.hwnd == hwnd as usize);
+            let window = HWND(hwnd);
+            // SAFETY: plain queries of our live presentation window. Never
+            // refocus or resize a window that the user has just switched away from.
+            if was_borderless && unsafe { GetForegroundWindow() == window && !IsIconic(window).as_bool() } {
+                switch_borderless(window);
+                tracing::info!("NEXUS Present recovery: windowed fallback applied");
+            } else {
+                tracing::info!("NEXUS Present recovery: no active borderless window");
+            }
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -20384,6 +20418,9 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+/// Restore the previous window only if the app is still foreground and
+/// borderless when it processes the recovery request.
+const RECOVER_WINDOWED: usize = 4;
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
