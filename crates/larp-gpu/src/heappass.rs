@@ -27,10 +27,13 @@ impl Job {
     }
 
     fn work(&self) {
+        // Publish once per participant, not once every eight slots.
+        let mut completed = 0;
+        let mut first_panic = None;
         loop {
             let start = self.next.fetch_add(CHUNK, Relaxed);
             if start >= self.slots.len() {
-                return;
+                break;
             }
             let end = (start + CHUNK).min(self.slots.len());
             // Optional work must not strand the pass if a mirror unwinds.
@@ -40,13 +43,18 @@ impl Job {
                     (self.mirror)(index, handle);
                 }
             }));
-            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(panic) = result
-                && done.1.is_none()
-            {
-                done.1 = Some(panic);
+            if let Err(panic) = result && first_panic.is_none() {
+                first_panic = Some(panic);
             }
-            done.0 += end - start;
+            completed += end - start;
+        }
+        if completed != 0 {
+            // Publish only completed claims, including a panicking chunk.
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            if done.1.is_none() {
+                done.1 = first_panic;
+            }
+            done.0 += completed;
             if done.0 == self.slots.len() {
                 self.finished.notify_all();
             }

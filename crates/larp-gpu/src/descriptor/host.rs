@@ -327,6 +327,14 @@ fn queue_buffer_change(changed: &AtomicChangeSet, index: u32, buffer: Option<By>
     }
 }
 
+/// Optional premaking hint only: the ordered pass still resolves the
+/// record, generation and upload independently.
+#[inline]
+fn already_published_for_premake(ready: u64, [tag, i, generation]: [u32; 3]) -> bool {
+    ready != 0 && ready != REMADE_AWAY && tag == VIEW_TAG
+        && ready == (u64::from(generation) << 32 | u64::from(i))
+}
+
 /// Commit under the slot lock after replacing the descriptor and its hold.
 /// The writer cleared `ready` before touching either. A failed upload leaves
 /// both keys clear, even when the same record was previously ready.
@@ -2651,6 +2659,17 @@ impl HostHeap {
     /// Parallel per-slot creation needs striped locks and no Radeon holds.
     pub(crate) fn heap_helpers_supported(&self) -> bool {
         matches!(&self.made, crate::renderopt::Made::Striped(_)) && !self.radeon_descriptor_holds
+    }
+
+    /// Helpers only warm cold slots. A ready key can change immediately;
+    /// the ordered pass must still mirror every selected slot.
+    pub(crate) fn premake_for_heap_pass(&self, index: u32, handle: u64) {
+        let ready = self.made_ready.get(index as usize)
+            .map_or(0, |key| key.load(std::sync::atomic::Ordering::Acquire));
+        if ready != 0 && already_published_for_premake(ready, super::read_record::<3>(handle)) {
+            return;
+        }
+        let _ = self.mirror_for_heap_pass(index, handle);
     }
 
     /// Report the hold under the same slot lock that judged the record.
@@ -5650,6 +5669,21 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_premake_hint_requires_exact_published_generation() {
+        let key = 2u64 << 32 | 7;
+        assert!(already_published_for_premake(key, [VIEW_TAG, 7, 2]));
+        for (ready, record) in [
+            (0, [VIEW_TAG, 7, 2]),
+            (REMADE_AWAY, [VIEW_TAG, u32::MAX, 0]),
+            (key, [VIEW_TAG, 7, 3]),
+            (key, [VIEW_TAG, 8, 2]),
+            (key, [0, 7, 2]),
+        ] {
+            assert!(!already_published_for_premake(ready, record));
+        }
+    }
 
     #[test]
     fn nexus_rejected_raw_view_never_publishes_stale_shadow() {

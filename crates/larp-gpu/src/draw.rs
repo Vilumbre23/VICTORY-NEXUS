@@ -4623,6 +4623,16 @@ const WATCH_BUCKET_SHIFT: u32 = 20;
 const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
 
 impl<T> Picks<T> {
+    fn begin_resolution(&mut self) -> u64 {
+        std::mem::take(&mut self.passes)
+    }
+
+    fn commit_resolution(&mut self, previous_passes: u64, seq: u64, ended: u64) {
+        self.seq = seq;
+        self.ended = ended;
+        self.passes = previous_passes.saturating_add(1);
+    }
+
     fn append_retries(&mut self, slots: &mut Vec<u32>) -> usize {
         let count = self.retry_slots.len();
         slots.append(&mut self.retry_slots);
@@ -7609,7 +7619,10 @@ impl State {
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
         // Never materialize histories which must be discarded in a full pass.
-        let first_pass = picks.passes == 0;
+        // Mark uncommitted before consuming dirty slots. If resolution
+        // unwinds, the next owner must scan rather than trust partial history.
+        let previous_passes = picks.begin_resolution();
+        let first_pass = previous_passes == 0;
         let change_count = seq.saturating_sub(picks.seq);
         let release_count = ended.saturating_sub(picks.ended);
         let changes = (!first_pass).then(|| crate::descriptor::stage::changes_in(picks.seq, seq)).flatten();
@@ -7626,7 +7639,7 @@ impl State {
         let retries = picks.append_retries(&mut slots);
         let mut why = [0u64; 5];
         why[0] = written_sorted as u64;
-        let all = match (picks.passes, changes, entries) {
+        let all = match (previous_passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
                 for entry in entries {
@@ -7656,9 +7669,6 @@ impl State {
         if all {
             why[3] = slots.len() as u64;
         }
-        picks.seq = seq;
-        picks.ended = ended;
-        picks.passes += 1;
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
         // in `SWEEP_PASSES` passes. It checks the events above: a slot it
@@ -7705,7 +7715,7 @@ impl State {
             let _zone = larp_tracy::zone_fine!("draw: heap pass premake");
             let work = named_slots.iter().filter_map(|&i| heap.handle(i).map(|h| (i, h))).collect();
             crate::heappass::premake(work, move |i, h| {
-                let _ = owned.mirror_for_heap_pass(i, h);
+                owned.premake_for_heap_pass(i, h);
             });
         }
         let ordered_at = std::time::Instant::now();
@@ -7832,6 +7842,7 @@ impl State {
             slots.clear();
             picks.dirty_slots = slots;
         }
+        picks.commit_resolution(previous_passes, seq, ended);
         drop(kept);
         let resolved_at = std::time::Instant::now();
         // The pass itself is gated to once per frame above, so every copy's
@@ -15466,6 +15477,21 @@ mod picks_tests {
     use std::sync::Arc;
 
     use super::{Mirrored, Picked, Picks, View};
+
+    #[test]
+    fn nexus_incomplete_heap_pass_forces_next_full_selection() {
+        let mut picks = Picks::<()>::default();
+        let previous = picks.begin_resolution();
+        picks.commit_resolution(previous, 11, 19);
+        assert_eq!((picks.passes, picks.seq, picks.ended), (1, 11, 19));
+        assert_eq!(picks.begin_resolution(), 1);
+        // Simulate a failed pass after its dirty slots were consumed.
+        assert_eq!((picks.passes, picks.seq, picks.ended), (0, 11, 19));
+        let previous = picks.begin_resolution();
+        assert_eq!(previous, 0); // run_heap_pass takes the full-scan branch.
+        picks.commit_resolution(previous, 22, 29);
+        assert_eq!((picks.passes, picks.seq, picks.ended), (1, 22, 29));
+    }
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
