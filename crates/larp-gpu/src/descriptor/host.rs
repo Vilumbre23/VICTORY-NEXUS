@@ -3355,7 +3355,7 @@ type BufferCopy = (crate::shadow::Found, u64, u64);
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn try_buffer_copy(view: &View) -> MakeResult<BufferCopy> {
-    Ok(buffer_copy_watched(view)?.and_then(|(copy, _)| copy))
+    Ok(buffer_copy_watched(view, crate::shadow::try_found)?.and_then(|(copy, _)| copy))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -3371,6 +3371,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
 /// empty ranges.
 pub(crate) fn buffer_copy_watched(
     view: &View,
+    mut find: impl FnMut(u64, u64) -> MakeResult<crate::shadow::Found>,
 ) -> MakeResult<(Option<BufferCopy>, (u64, u64))> {
     let Some((address, len)) = buffer_range(view).filter(|&(_, len)| len != 0) else {
         return Ok(None);
@@ -3384,11 +3385,11 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::try_found(base, width)?
+        && let Some(shadow) = find(base, width)?
     {
         return Ok(Some((Some((shadow, address, len)), watch)));
     }
-    let found = crate::shadow::try_found(address, len)?.map(|shadow| (shadow, address, len));
+    let found = find(address, len)?.map(|shadow| (shadow, address, len));
     Ok(Some((found, watch)))
 }
 

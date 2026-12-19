@@ -4331,6 +4331,55 @@ impl WatchSlots {
     }
 }
 
+// Only reuse a successful shadow lookup. Re-read the slot, generation, extent
+// and watch on every visit. The whole resource and a subview may alias
+// different buffers, so even a contained range is not an exact match.
+struct PassCopies<T> {
+    slots: [Option<([u64; 5], std::sync::Arc<T>)>; 64],
+    hits: usize,
+    asks: usize,
+}
+
+impl<T> PassCopies<T> {
+    fn new() -> Self {
+        Self { slots: [const { None }; 64], hits: 0, asks: 0 }
+    }
+
+    fn lookup(
+        &mut self,
+        key: [u64; 5],
+        find: impl FnOnce() -> Lookup<std::sync::Arc<T>>,
+        used: impl FnOnce(&T),
+    ) -> Lookup<std::sync::Arc<T>> {
+        self.asks += 1;
+        let [address, len, ..] = key;
+        let hash = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = &mut self.slots[(hash >> 58) as usize];
+        if let Some((saved, copy)) = slot && *saved == key {
+            self.hits += 1;
+            used(copy);
+            return Ok(Some(copy.clone()));
+        }
+        let copy = find()?;
+        if let Some(copy) = &copy {
+            *slot = Some((key, copy.clone()));
+        }
+        Ok(copy)
+    }
+}
+
+impl PassCopies<crate::shadow::Shadow> {
+    fn resolve(&mut self, address: u64, len: u64) -> Lookup<crate::shadow::Found> {
+        // Sample before lookup, just like Memo. A mutation during a miss
+        // invalidates this answer on the very next probe.
+        let key = [
+            address, len, crate::descriptor::stage::seq(), crate::descriptor::ended_count(), crate::frame::current(),
+        ];
+        self.lookup(key, || crate::shadow::try_find(address, len), crate::shadow::Shadow::used_again)
+            .map(|copy| copy.map(crate::shadow::Found::Shared))
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -4338,6 +4387,9 @@ struct Picks<T = crate::shadow::Shadow> {
     passes: u64,
     /// Reuse the dirty-slot vector between passes on this heap.
     dirty_slots: Vec<u32>,
+    // UploadUnavailable is transient. An empty pick alone has no watch to
+    // bring it back when the very next upload succeeds without a new write.
+    retry_slots: Vec<u32>,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
     seq: u64,
@@ -4373,6 +4425,7 @@ impl<T> Default for Picks<T> {
         Self {
             passes: 0,
             dirty_slots: Vec::new(),
+            retry_slots: Vec::new(),
             seq: 0,
             ended: 0,
             #[cfg(feature = "diagnostics")]
@@ -4547,6 +4600,12 @@ const WATCH_BUCKET_SHIFT: u32 = 20;
 const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
 
 impl<T> Picks<T> {
+    fn append_retries(&mut self, slots: &mut Vec<u32>) -> usize {
+        let count = self.retry_slots.len();
+        slots.append(&mut self.retry_slots);
+        count
+    }
+
     fn index_watch(&mut self, watch: (u64, u64)) {
         let (start, end) = watch;
         if end <= start {
@@ -7516,6 +7575,7 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let acquired_at = std::time::Instant::now();
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -7525,12 +7585,24 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
-        let entries = crate::descriptor::ended_in(picks.ended, ended);
+        // Never materialize histories which must be discarded in a full pass.
+        let first_pass = picks.passes == 0;
+        let change_count = seq.saturating_sub(picks.seq);
+        let release_count = ended.saturating_sub(picks.ended);
+        let changes = (!first_pass).then(|| crate::descriptor::stage::changes_in(picks.seq, seq)).flatten();
+        let entries = changes.as_ref().and_then(|_| crate::descriptor::ended_in(picks.ended, ended));
+        let trigger = match (first_pass, changes.is_some(), entries.is_some()) {
+            (true, ..) => "initial",
+            (_, false, _) => "change_history_gap",
+            (_, _, false) => "release_history_gap",
+            _ => "incremental",
+        };
         let mut slots = std::mem::take(&mut picks.dirty_slots);
         host.buffer_changes_into(&mut slots);
         let written_sorted = slots.len();
+        let retries = picks.append_retries(&mut slots);
         let mut why = [0u64; 5];
+        why[0] = written_sorted as u64;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -7542,7 +7614,6 @@ impl State {
                     let changes = joined(changes);
                     picks.slots_meeting(&changes, &mut slots);
                 }
-                why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
                 false
@@ -7614,6 +7685,12 @@ impl State {
                 let _ = owned.mirror_for_heap_pass(i, h);
             });
         }
+        let ordered_at = std::time::Instant::now();
+        let large = slots.len() >= crate::heappass::MIN_SLOTS;
+        let mut memo = large.then(PassCopies::new);
+        let mut mirror_time = std::time::Duration::ZERO;
+        let mut lookup_time = std::time::Duration::ZERO;
+        let mut retry = Vec::new();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -7621,8 +7698,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            let mirror_at = large.then(std::time::Instant::now);
             let handle = heap.handle(index);
             let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
+            if let Some(at) = mirror_at {
+                mirror_time += at.elapsed();
+            }
             picks.refresh(index, mirrored, |_picks, view| {
                 let now = match (&view, handle) {
                     (Some(view), Some(handle)) => {
@@ -7643,7 +7724,20 @@ impl State {
                         }
                         // The copy the slot shows (`buffer_copy`), not the one
                         // the view's range alone would find.
-                        crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
+                        let lookup_at = large.then(std::time::Instant::now);
+                        let answer = crate::descriptor::host::buffer_copy_watched(view, |address, len| {
+                            match &mut memo {
+                                Some(cache) => cache.resolve(address, len),
+                                None => crate::shadow::try_found(address, len),
+                            }
+                        });
+                        if let Some(at) = lookup_at {
+                            lookup_time += at.elapsed();
+                        }
+                        if answer.is_err() {
+                            retry.push(index);
+                        }
+                        answer.ok().flatten().map(|(found, watch)| {
                             let copy = found.map(|(shadow, address, len)| {
                                 #[cfg(feature = "diagnostics")]
                                 if host.shows(index, &shadow.buffer) == Some(false) {
@@ -7700,6 +7794,12 @@ impl State {
                 now
             });
         }
+        let upload_unavailable = retry.len();
+        if !retry.is_empty() {
+            picks.retry_slots = retry;
+        }
+        let (lookup_asks, lookup_hits) = memo.as_ref().map_or((0, 0), |m| (m.asks, m.hits));
+        drop(memo);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -7750,9 +7850,15 @@ impl State {
         if elapsed >= 40_000 && SLOW_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::warn!(
                 frame = crate::frame::current(), full_pass = all, selected, views, copies = spans.len(),
-                title_writes = why[0], releases = why[1], remapped = why[2],
+                trigger, change_count, release_count, retries, upload_unavailable,
+                title_writes = why[0], incremental_releases = why[1], incremental_remapped = why[2],
+                lock_ms = acquired_at.duration_since(started).as_secs_f64() * 1000.0,
                 select_ms = selected_at.duration_since(started).as_secs_f64() * 1000.0,
                 resolve_ms = resolved_at.duration_since(selected_at).as_secs_f64() * 1000.0,
+                premake_ms = ordered_at.duration_since(selected_at).as_secs_f64() * 1000.0,
+                detailed = large, lookup_asks, lookup_hits,
+                mirror_ms = mirror_time.as_secs_f64() * 1000.0,
+                lookup_ms = lookup_time.as_secs_f64() * 1000.0,
                 refresh_ms = elapsed.saturating_sub(resolved_at.duration_since(started).as_micros() as u64) as f64 / 1000.0,
                 "NEXUS slow descriptor heap pass"
             );
@@ -15530,6 +15636,60 @@ mod picks_tests {
         assert!(picks.by_watch.is_empty());
         assert!(picks.by_bucket.is_empty());
         assert!(picks.large_watches.is_empty());
+    }
+
+    #[test]
+    fn nexus_heap_reuses_exact_copies_but_keeps_each_slot_and_its_span() {
+        let mut cache = super::PassCopies::new();
+        let mut picks = Picks::<u32>::default();
+        let mut loads = 0;
+        let mut uses = 0;
+        // Multiple views per buffer, differing offsets and lengths. Each
+        // record must still be inspected even on a successful lookup hit.
+        for slot in 0..42_200u32 {
+            let base = 0x10000 + u64::from(slot / 8) * 4096;
+            let from = base + u64::from(slot % 8) * 32;
+            let shared = cache.lookup([base, 4096, 1, 2, 3], || {
+                loads += 1;
+                Ok(Some(Arc::new(slot / 8)))
+            }, |_| uses += 1).unwrap().unwrap();
+            picks.update(slot, Some(Picked {
+                copy: Some((shared, from, from + 32)), watch: (base, base + 4096), entry: Some(slot),
+            }));
+        }
+        assert_eq!((loads, uses), (5275, 36925));
+        assert_eq!((picks.views, picks.by_entry.len()), (42_200, 42_200));
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 5275);
+        assert!(spans.iter().all(|(copy, from, to)| *from == 0x10000 + u64::from(**copy) * 4096 && *to == *from + 256));
+        let mut changed = Vec::new();
+        picks.slots_meeting(&[(0x10000, 0x10001)], &mut changed);
+        changed.sort_unstable();
+        assert_eq!(changed, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn nexus_heap_lookup_rejects_aliases_releases_and_failed_uploads() {
+        let original = [65536, 4096, 1, 1, 1];
+        for i in 0..5 {
+            let mut cache = super::PassCopies::new();
+            let mut changed = original;
+            changed[i] += 1;
+            let get = || Ok(Some(Arc::new(1)));
+            cache.lookup(original, get, |_| unreachable!()).unwrap();
+            assert!(cache.lookup(changed, || Err(super::UploadUnavailable), |_| unreachable!()).is_err());
+            assert!(cache.lookup(changed, || Ok(None), |_| unreachable!()).unwrap().is_none());
+            assert_eq!(*cache.lookup(changed, || Ok(Some(Arc::new(2))), |_| unreachable!()).unwrap().unwrap(), 2);
+            assert_eq!(cache.hits, 0);
+        }
+        let mut picks = Picks::<u32>::default();
+        picks.retry_slots.extend([1, 8]);
+        let mut written = vec![1, 3];
+        assert_eq!(picks.append_retries(&mut written), 2);
+        written.sort_unstable();
+        written.dedup();
+        assert_eq!(written, [1, 3, 8]);
+        assert_eq!(picks.append_retries(&mut written), 0);
     }
 
     #[test]
