@@ -33,6 +33,7 @@ mod shader_output;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
+    println!("cargo:rerun-if-changed=build_support/shader_deps.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -64,20 +65,11 @@ fn profile(name: &str) -> Option<&'static str> {
     STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
 }
 
+#[path = "build_support/shader_deps.rs"]
+mod shader_deps;
+
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
-            *newest = (*newest).max(modified(&path));
-        }
-    }
 }
 
 fn dxc() -> PathBuf {
@@ -201,8 +193,6 @@ fn replacements() {
         .open(repo.join("target").join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
-    let mut include = None;
-    newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
@@ -231,7 +221,8 @@ fn replacements() {
             }
             continue;
         }
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        let latest_source = shader_deps::latest(path);
+        let fresh = |to: &Path| latest_source.zip(modified(to)).is_some_and(|(needed, made)| made >= needed);
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
         }

@@ -53,6 +53,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test replacement shader dependency tracking
+        shell: pwsh
+        run: |
+          $testExe = Join-Path $env:RUNNER_TEMP 'nexus-shader-deps.exe'
+          rustc --edition=2024 --test apps/larp/build_support/shader_deps.rs -o $testExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $testExe
+          exit $LASTEXITCODE
       - name: Check runtime and tests before linking
         shell: pwsh
         run: |
