@@ -4336,6 +4336,8 @@ impl WatchSlots {
 /// copies by the memory it is told for.
 struct Picks<T = crate::shadow::Shadow> {
     passes: u64,
+    /// Reuse the dirty-slot vector between passes on this heap.
+    dirty_slots: Vec<u32>,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
     seq: u64,
@@ -4370,6 +4372,7 @@ impl<T> Default for Picks<T> {
     fn default() -> Self {
         Self {
             passes: 0,
+            dirty_slots: Vec::new(),
             seq: 0,
             ended: 0,
             #[cfg(feature = "diagnostics")]
@@ -7401,7 +7404,7 @@ impl State {
         // Per host heap: what each slot's buffer view reads, kept from pass
         // to pass ([`Picks`]; to look at all 83,000 slots takes 0.1 s at
         // best). A pass looks again at the slots something named since the
-        // last one: the title wrote the slot (`HostHeap::buffer_changes`),
+        // last one: the title wrote the slot (`HostHeap::buffer_changes_into`),
         // a release ended its view (`descriptor::ended_in`), or the host
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
@@ -7418,7 +7421,9 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        let mut slots = std::mem::take(&mut picks.dirty_slots);
+        host.buffer_changes_into(&mut slots);
+        let written_sorted = slots.len();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -7442,8 +7447,12 @@ impl State {
                 true
             }
         };
-        slots.sort_unstable();
-        slots.dedup();
+        // The change bitset yields sorted, unique indices. Only indices
+        // appended by the invalidation lookups or a full pass need sorting.
+        if slots.len() != written_sorted {
+            slots.sort_unstable();
+            slots.dedup();
+        }
         if all {
             why[3] = slots.len() as u64;
         }
@@ -7478,6 +7487,7 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        let selected_at = std::time::Instant::now();
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -7587,7 +7597,14 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
+        let selected = slots.len();
+        // Do not pin transient full-heap spikes on inactive descriptor heaps.
+        if slots.capacity() <= 262_144 {
+            slots.clear();
+            picks.dirty_slots = slots;
+        }
         drop(kept);
+        let resolved_at = std::time::Instant::now();
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -7616,12 +7633,24 @@ impl State {
             shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(selected as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         let elapsed = started.elapsed().as_micros() as u64;
         HEAP_BUFFER_MICROS.fetch_add(elapsed, Ordering::Relaxed);
         crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, elapsed);
+        // Name the slow phase even in Release, but never log every frame.
+        static SLOW_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if elapsed >= 40_000 && SLOW_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                frame = crate::frame::current(), full_pass = all, selected, views, copies = spans.len(),
+                title_writes = why[0], releases = why[1], remapped = why[2],
+                select_ms = selected_at.duration_since(started).as_secs_f64() * 1000.0,
+                resolve_ms = resolved_at.duration_since(selected_at).as_secs_f64() * 1000.0,
+                refresh_ms = elapsed.saturating_sub(resolved_at.duration_since(started).as_micros() as u64) as f64 / 1000.0,
+                "NEXUS slow descriptor heap pass"
+            );
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -7629,7 +7658,7 @@ impl State {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
             tracing::debug!(
-                slots = slots.len(),
+                slots = selected,
                 views,
                 copies = spans.len(),
                 mb = bytes >> 20,

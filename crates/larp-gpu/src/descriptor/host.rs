@@ -85,7 +85,7 @@ pub(crate) struct HostHeap {
     /// for shaders that pick buffers from the whole heap.
     buffers: AtomicSlotSet,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
+    /// [`HostHeap::buffer_changes_into`] last took them (lock-free 2-level bitset).
     changed: AtomicChangeSet,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
@@ -286,9 +286,9 @@ impl AtomicChangeSet {
         (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
     }
 
-    fn drain(&self) -> Vec<u32> {
+    fn drain_into(&self, out: &mut Vec<u32>) {
         use std::sync::atomic::Ordering;
-        let mut out = Vec::new();
+        out.clear();
         for (sw, summary_word) in self.summary.iter().enumerate() {
             if summary_word.load(Ordering::Acquire) == 0 {
                 continue;
@@ -308,7 +308,6 @@ impl AtomicChangeSet {
                 }
             }
         }
-        out
     }
 
     #[cfg(test)]
@@ -351,9 +350,11 @@ fn publish_mirror_key(
     }
 }
 
-/// Drains `changed` lock-free via its 2-level summary bitset.
+#[cfg(test)]
 fn drain_buffer_changes(changed: &AtomicChangeSet) -> Vec<u32> {
-    changed.drain()
+    let mut out = Vec::new();
+    changed.drain_into(&mut out);
+    out
 }
 
 /// Updates lock-free `buffers` membership for title slot `index` (serialized
@@ -1930,12 +1931,17 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+    pub(crate) fn buffer_changes_into(&self, slots: &mut Vec<u32>) {
+        self.changed.drain_into(slots);
+    }
+
+    #[cfg(test)]
+    fn buffer_changes(&self) -> Vec<u32> {
         drain_buffer_changes(&self.changed)
     }
 
     /// Whether title slot `index` is among those the next
-    /// [`HostHeap::buffer_changes`] gives.
+    /// [`HostHeap::buffer_changes_into`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
         self.changed.contains(index)
@@ -5894,6 +5900,65 @@ mod tests {
         assert!(Mirrored::Resolved(None).recorded_view().is_none());
         let live = Mirrored::Resolved(Some(View::Constant(256, 64)));
         assert!(matches!(live.recorded_view(), Some(View::Constant(256, 64))));
+    }
+
+    #[test]
+    fn nexus_heap_changes_drain_reuses_storage_and_preserves_new_marks() {
+        let changed = AtomicChangeSet::new(8193);
+        let mut out = Vec::with_capacity(32);
+        out.push(u32::MAX);
+        let storage = out.as_ptr();
+        for slot in [8192, 4096, 63, 4096, 0, 64, 8193] {
+            changed.insert(slot);
+        }
+        changed.drain_into(&mut out);
+        assert_eq!(out, [0, 63, 64, 4096, 8192]);
+        assert_eq!(out.as_ptr(), storage);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // An already-drained slot can be marked again by a producer.
+                changed.insert(4096);
+                changed.insert(4095);
+            });
+        });
+        assert_eq!(out, [0, 63, 64, 4096, 8192]);
+        changed.drain_into(&mut out);
+        assert_eq!(out, [4095, 4096]);
+        changed.drain_into(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.as_ptr(), storage);
+    }
+
+    #[test]
+    fn nexus_heap_changes_reused_drain_preserves_concurrent_insertions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let changed = AtomicChangeSet::new(8192);
+        let finished = AtomicUsize::new(0);
+        let mut out = Vec::with_capacity(8192);
+        let mut seen = vec![false; 8192];
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let (changed, finished) = (&changed, &finished);
+                scope.spawn(move || {
+                    for slot in (worker..8192).step_by(4) {
+                        changed.insert(slot);
+                    }
+                    finished.fetch_add(1, Ordering::AcqRel);
+                });
+            }
+            let mut collect = |out: &mut Vec<u32>| {
+                changed.drain_into(out);
+                for &slot in out.iter() {
+                    assert!(!std::mem::replace(&mut seen[slot as usize], true));
+                }
+            };
+            while finished.load(Ordering::Acquire) < 4 {
+                collect(&mut out);
+                std::thread::yield_now();
+            }
+            collect(&mut out);
+        });
+        assert!(seen.into_iter().all(|marked| marked));
     }
 
     #[test]
