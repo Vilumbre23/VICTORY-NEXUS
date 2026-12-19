@@ -2100,7 +2100,9 @@ fn nexus_measured_stall_key(key: &str) -> bool {
         "6211df5d5bdae515523a6793cdd43946" |
         "720020a6ea9bd34bd59a06a643d8a9a7" |
         "e145dcf440c70e739c0164c016dca6b5" |
-        "b2509d682ce216cc9e3dcb024a752380")
+        "b2509d682ce216cc9e3dcb024a752380" |
+        // 5296e22, frame 29707: measured 151 ms, no-depth mesh + pixel.
+        "1575d0b1066fc661eeee3eb1aa92078a")
 }
 
 fn nexus_mark_measured_stall(p: &Pending) {
@@ -2125,6 +2127,9 @@ fn nexus_measured_stalls_match_full_state_key_only() {
     assert!(!nexus_measured_stall_key("48171db192197c54"));
     assert!(nexus_measured_stall_key("641392772258ced4812a25eaba6b75f7"));
     assert!(nexus_measured_stall_key("512abe90269817aeca617249e5e792ce"));
+    assert!(nexus_measured_stall_key("1575d0b1066fc661eeee3eb1aa92078a"));
+    assert!(!nexus_measured_stall_key("1575d0b1066fc661eeee3eb1aa92078b"));
+    assert!(!nexus_measured_stall_key("1575d0b1066fc661"));
 }
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
