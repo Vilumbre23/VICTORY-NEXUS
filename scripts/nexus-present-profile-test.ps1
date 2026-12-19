@@ -108,3 +108,58 @@ try {
     [Environment]::SetEnvironmentVariable('LARP_NEXUS_PRESENT_RECOVERY', $previousRecovery, 'Process')
 }
 Write-Host 'NEXUS Present recovery opt-in, compatibility and default profile passed.'
+
+$priority = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -like '$NoSubrenderBoost*'
+}, $true)
+if ($priority.Count -ne 2) { throw 'Expected one Subrender guard and one opt-in block.' }
+$guard = [scriptblock]::Create($priority[0].Extent.Text)
+$apply = [scriptblock]::Create($priority[1].Extent.Text)
+$NoSubrenderBoost = $true
+foreach ($case in @(
+    @{ Action = 'Prepare'; Online = $false; Profile = 'Off'; Deferred = '1' },
+    @{ Action = 'Play'; Online = $true; Profile = 'Off'; Deferred = '1' },
+    @{ Action = 'Play'; Online = $false; Profile = 'Train'; Deferred = '1' },
+    @{ Action = 'Play'; Online = $false; Profile = 'Off'; Deferred = '0' }
+)) {
+    $Action = $case.Action
+    $Online = $case.Online
+    $ProfileGuided = $case.Profile
+    $DeferredLists = $case.Deferred
+    $blocked = $false
+    try { . $guard } catch {
+        if ($_.Exception.Message -notlike 'NoSubrenderBoost requires offline*') { throw }
+        $blocked = $true
+    }
+    if (!$blocked) { throw 'Unexpectedly accepted an incompatible Subrender profile.' }
+}
+$Action = 'Play'
+$Online = $false
+$ProfileGuided = 'Off'
+$DeferredLists = '1'
+$prevPriority = [Environment]::GetEnvironmentVariable('LARP_SUBRENDER_BOOST_PRIORITY', 'Process')
+$prevThin = [Environment]::GetEnvironmentVariable('LARP_THIN_PRIORITY', 'Process')
+try {
+    $env:LARP_SUBRENDER_BOOST_PRIORITY = 'unchanged'
+    $env:LARP_THIN_PRIORITY = 'demand'
+    $runLabel = 'vice-reflex-off-crowd-present-recovery'
+    $NoSubrenderBoost = $false
+    . $guard
+    . $apply
+    if ($env:LARP_SUBRENDER_BOOST_PRIORITY -ne 'unchanged' -or $runLabel -ne 'vice-reflex-off-crowd-present-recovery') {
+        throw 'Subrender comparison changed its baseline.'
+    }
+    $NoSubrenderBoost = $true
+    . $guard
+    . $apply
+    if ($env:LARP_SUBRENDER_BOOST_PRIORITY -ne 'off' -or $env:LARP_THIN_PRIORITY -ne 'demand' -or
+        $runLabel -ne 'vice-reflex-off-crowd-present-recovery-subrender-normal') {
+        throw 'Subrender comparison changed more than its intended priority.'
+    }
+} finally {
+    [Environment]::SetEnvironmentVariable('LARP_SUBRENDER_BOOST_PRIORITY', $prevPriority, 'Process')
+    [Environment]::SetEnvironmentVariable('LARP_THIN_PRIORITY', $prevThin, 'Process')
+}
+Write-Host 'NEXUS Subrender priority A/B passed.'

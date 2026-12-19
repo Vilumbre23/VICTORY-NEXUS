@@ -12,6 +12,9 @@ borderless in the title settings for both passes. Logs get a -composed tag.
 Offline Play-only: after a successful direct DXGI Present takes at least
 one second, request restoration of the focused borderless window to windowed.
 Does not interrupt the first blocked call or modify saved settings.
+.PARAMETER NoSubrenderBoost
+Offline Play-only comparison: leave Thin worker policy unchanged, but do not
+raise Subrender worker priority in critical phases. Uses the same cache.
 .PARAMETER ProfileGuided
 Off (default) keeps the normal runtime. Train prepares a separate instrumented
 runtime; Play a representative clean Story route and exit normally. Optimize
@@ -33,6 +36,7 @@ param(
     [switch]$TraceHitches,
     [switch]$ComposedBorderless,
     [switch]$RecoverPresent,
+    [switch]$NoSubrenderBoost,
     [switch]$HeapPassHelpers,
     [ValidateSet(0,4,6)][int]$StorageWorkers = 0,
     [ValidateSet('Off','Train','Optimize')][string]$ProfileGuided = 'Off',
@@ -86,6 +90,9 @@ if ($RecoverPresent -and ($Action -ne 'Play' -or $Online -or $ComposedBorderless
 }
 if ($ComposedBorderless -and ($Action -ne 'Play' -or $Online -or $ProfileGuided -ne 'Off')) {
     throw 'ComposedBorderless is an offline Play-only comparison using the non-PGO runtime.'
+}
+if ($NoSubrenderBoost -and ($Action -ne 'Play' -or $Online -or $ProfileGuided -ne 'Off' -or $DeferredLists -eq '0')) {
+    throw 'NoSubrenderBoost requires offline non-PGO Play with deferred lists enabled.'
 }
 if ($ProfileGuided -ne 'Off' -and ($Online -or $WithVice)) { throw 'PGO training and comparison require clean Story mode.' }
 if ($StorageWorkers -ne 0 -and ($Online -or $WithVice)) {
@@ -518,6 +525,10 @@ if ($Action -eq 'Prepare') {
         $env:LARP_NEXUS_PRESENT_RECOVERY = '1'
         $runLabel += '-present-recovery'
     }
+    if ($NoSubrenderBoost) {
+        $env:LARP_SUBRENDER_BOOST_PRIORITY = 'off'
+        $runLabel += '-subrender-normal'
+    }
     $env:LARP_LOG_FILE = "$root\logs\play-R4-$runLabel-$stamp.log"
     if ($null -ne $pgo -and $pgo.playEnv) { $env:LLVM_PROFILE_FILE = $pgo.playEnv }
     if ($Online) {
@@ -538,7 +549,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | ComposedBorderless=$ComposedBorderless | RecoverPresent=$RecoverPresent | TraceHitches=$TraceHitches"
+    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | ComposedBorderless=$ComposedBorderless | RecoverPresent=$RecoverPresent | NoSubrenderBoost=$NoSubrenderBoost | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     # A small, transient dip during the verified backup should not abort Play.
     # Keep the same hard floor and do not launch if it does not recover.
