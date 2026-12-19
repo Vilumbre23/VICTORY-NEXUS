@@ -1175,7 +1175,19 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+type LayoutSnapshot = smallvec::SmallVec<[([u32; 6], u32); 4]>;
+
 impl Layouts {
+    fn snapshot(&self) -> LayoutSnapshot {
+        if self.each.is_empty() {
+            smallvec::smallvec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each.iter().enumerate()
+                .map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout))
+                .collect()
+        }
+    }
+
     fn state(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         let [mips, slices, planes] = shape;
         if sub[1] == 0 && sub[0] == u32::MAX {
@@ -1215,6 +1227,27 @@ impl Layouts {
 mod layout_tests {
     use super::Layouts;
     use crate::barriers::{WHOLE, subresource_in_range};
+
+    #[test]
+    fn nexus_texture_layout_snapshot_keeps_common_ranges_inline_and_restores_whole_layout() {
+        for mips in [3, 9] {
+            let mut layouts = Layouts { all: 1, each: Vec::new() };
+            let whole = layouts.snapshot();
+            assert_eq!(whole.as_slice(), &[(WHOLE, 1)]);
+            assert!(!whole.spilled());
+            layouts.state([mips, 1, 1], [1, 0, 0, 0, 0, 0], 7);
+            let mixed = layouts.snapshot();
+            assert_eq!(mixed.len(), mips as usize);
+            assert_eq!(mixed.spilled(), mips > 4);
+            for (i, &(sub, layout)) in mixed.iter().enumerate() {
+                assert_eq!(sub, [i as u32, 0, 0, 0, 0, 0]);
+                assert_eq!(layout, if i == 1 { 7 } else { 1 });
+            }
+            layouts.state([mips, 1, 1], WHOLE, 2);
+            assert_eq!(layouts.snapshot().as_slice(), &[(WHOLE, 2)]);
+            assert_eq!(mixed[1].1, 7); // The earlier snapshot is still valid.
+        }
+    }
 
     #[test]
     fn nexus_stated_ranges_match_barrier_membership_even_when_ends_overflow() {
@@ -2026,13 +2059,8 @@ impl HostTexture {
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
-    pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+    pub(crate) fn layouts(&self) -> LayoutSnapshot {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
     }
 
     /// A barrier of the title's in a list now submitted leaves the

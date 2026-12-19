@@ -11155,16 +11155,17 @@ impl Host {
         if uploads.is_empty() {
             return;
         }
-        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
-        // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = FastSet::default();
+        // Use the same unique identities for flight accounting and the
+        // layout transitions, but keep each actual copy in event order.
+        let mut keys = UploadHoldKeys::default();
+        let textures: smallvec::SmallVec<[_; 8]> = uploads.iter().filter_map(|u| {
+            keys.take_first(std::sync::Arc::as_ptr(&u.host) as usize, || &*u.host)
+        }).collect();
+        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| keys.touches_keys(&t.textures));
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
-        for u in &uploads {
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
-                continue;
-            }
-            crate::barriers::append_bracket(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
+        for texture in textures {
+            crate::barriers::append_bracket(texture, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
         let coalesce = coalesce.filter(|_| {
             crate::barriers::can_prepend_upload(&back, crate::barriers::scoped_barriers())
@@ -22126,6 +22127,40 @@ impl UploadHoldKeys {
     fn take_first<T>(&mut self, key: usize, acquire: impl FnOnce() -> T) -> Option<T> {
         self.insert(key).then(acquire)
     }
+
+    fn touches_keys<T>(&self, touched: &FastMap<usize, T>) -> bool {
+        match &self.spill {
+            Some(keys) if keys.len() > touched.len() => touched.keys().any(|k| keys.contains(k)),
+            Some(keys) => keys.iter().any(|k| touched.contains_key(k)),
+            None => self.inline[..self.len].iter().any(|k| touched.contains_key(k)),
+        }
+    }
+}
+
+#[test]
+fn nexus_object_upload_flight_matches_unique_textures_for_both_batch_sizes() {
+    let mut keys = UploadHoldKeys::default();
+    let mut touched = FastMap::default();
+    assert!(!keys.touches_keys::<()>(&touched));
+    for key in 0..8 {
+        keys.insert(key);
+    }
+    touched.insert(99, ());
+    assert!(!keys.touches_keys(&touched));
+    touched.insert(3, ());
+    assert!(keys.touches_keys(&touched));
+    for key in 8..24 {
+        keys.insert(key);
+    }
+    touched.remove(&3);
+    assert!(!keys.touches_keys(&touched));
+    touched.insert(23, ());
+    assert!(keys.touches_keys(&touched));
+    touched.remove(&23);
+    touched.extend((50..100).map(|key| (key, ())));
+    assert!(!keys.touches_keys(&touched));
+    touched.insert(12, ());
+    assert!(keys.touches_keys(&touched));
 }
 
 #[test]

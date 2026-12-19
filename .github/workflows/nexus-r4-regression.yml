@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches, r5-10-hitch-audit, r5-11-submit-reuse, r5-12-storage-queue, r5-13-heap-helpers, r5-14-rt-sizing, r5-15-descriptor-path, r5-16-playtest-gate, r5-18-geometry-tiles, r5-19-heap-pass, r5-20-indirect-outcomes, r5-21-present-ingress, r5-22-hitch-evidence, r5-23-upload-holds]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches, r5-10-hitch-audit, r5-11-submit-reuse, r5-12-storage-queue, r5-13-heap-helpers, r5-14-rt-sizing, r5-15-descriptor-path, r5-16-playtest-gate, r5-18-geometry-tiles, r5-19-heap-pass, r5-20-indirect-outcomes, r5-21-present-ingress, r5-22-hitch-evidence, r5-23-upload-holds, r5-24-texture-barriers]
   workflow_dispatch:
 
 permissions:
