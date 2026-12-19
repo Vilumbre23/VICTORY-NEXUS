@@ -9,6 +9,47 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
 
+// Only timed in explicitly traced, short chunks. RAII records early-return
+// and continue paths too; log the opcode name but never command operands.
+pub(super) struct SlowCall {
+    op: u64,
+    threshold: u64,
+    start: Instant,
+    start_frame: u64,
+}
+impl SlowCall {
+    pub(super) fn new(op: u64, threshold: u64) -> Self {
+        Self { op, threshold, start: Instant::now(), start_frame: crate::frame::current() }
+    }
+}
+impl Drop for SlowCall {
+    fn drop(&mut self) {
+        let us = self.start.elapsed().as_micros() as u64;
+        if us < self.threshold {
+            return;
+        }
+        use super::{Plain, BARRIER, BARRIER_GROUPS, CLOSE, RESET, TABLE, TARGETS, UPLOAD};
+        let command = match self.op {
+            RESET => "reset",
+            CLOSE => "close",
+            UPLOAD => "upload",
+            BARRIER | BARRIER_GROUPS => "barriers",
+            TABLE => "descriptor_table",
+            TARGETS => "render_targets",
+            n if n == Plain::SET_PIPELINE as u64 => "pipeline",
+            n if n == Plain::DRAW as u64 || n == Plain::DRAW_INDEXED as u64 => "draw",
+            n if n == Plain::EXECUTE_INDIRECT as u64 => "indirect",
+            n if n == Plain::DISPATCH_MESH as u64 || n == Plain::DISPATCH_MESH_X as u64 => "mesh",
+            n if n == Plain::DISPATCH as u64 || n == Plain::DISPATCH_X as u64 => "dispatch",
+            _ => "other",
+        };
+        tracing::info!(start_frame = self.start_frame, frame = crate::frame::current(),
+            opcode = self.op, command, elapsed_us = us,
+            tid = crate::host::thread_id(), "NEXUS slow Thin command in short chunk");
+    }
+}
+
+
 #[cfg(windows)]
 fn thread_cycles() -> Option<u64> {
     use windows_sys::Win32::Foundation::HANDLE;
