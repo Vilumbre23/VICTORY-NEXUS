@@ -10920,8 +10920,10 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        let mut buffers: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::new();
+        let mut gpu_holds: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::new();
+        let mut raw_keys = UploadHoldKeys::default();
+        let mut output_keys = UploadHoldKeys::default();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
@@ -10934,14 +10936,16 @@ impl Host {
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
+                    buffers.extend(raw_keys.take_first(buffer.as_raw() as usize, || buffer.clone()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
                 Op::GpuUpload { into, prepared, subresource } => {
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    buffers.extend(raw_keys.take_first(prepared.raw.as_raw() as usize, || prepared.raw.clone()));
+                    gpu_holds.extend(output_keys.take_first(prepared.output.as_raw() as usize, || {
+                        (prepared.output.clone(), prepared.scratch_hold())
+                    }));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { prepared, subresource: *subresource, into: i });
                     }
@@ -11122,11 +11126,12 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(buffers);
-        // The GPU detiles' scratch outputs, each arena once: the hold beside
-        // each buffer keeps its arena alive until this
-        // submission has finished, as the upload buffers above.
-        let gpu_holds = unique_buffers_by_key(gpu_holds, |(buffer, _)| buffer.as_raw() as usize);
+        // The first hold was acquired during op resolution, before recording,
+        // so neither the raw staging buffer nor the GPU detile scratch can
+        // disappear while this list is in flight.
+        for buffer in buffers {
+            retire(buffer);
+        }
         for hold in gpu_holds {
             retire(hold);
         }
@@ -22089,6 +22094,61 @@ mod borderless_tests {
     }
 }
 
+/// First-seen resource keys for one upload batch. The common small batch
+/// uses stack storage; rows that share an arena never clone another hold.
+#[derive(Default)]
+struct UploadHoldKeys {
+    inline: [usize; 8],
+    len: usize,
+    spill: Option<FastSet<usize>>,
+}
+
+impl UploadHoldKeys {
+    fn insert(&mut self, key: usize) -> bool {
+        if let Some(keys) = &mut self.spill {
+            return keys.insert(key);
+        }
+        if self.inline[..self.len].contains(&key) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = key;
+            self.len += 1;
+        } else {
+            let mut keys = FastSet::default();
+            keys.extend(self.inline);
+            keys.insert(key);
+            self.spill = Some(keys);
+        }
+        true
+    }
+
+    fn take_first<T>(&mut self, key: usize, acquire: impl FnOnce() -> T) -> Option<T> {
+        self.insert(key).then(acquire)
+    }
+}
+
+#[test]
+fn nexus_mip_upload_holds_are_acquired_once_across_inline_and_spilled_keys() {
+    let mut keys = UploadHoldKeys::default();
+    let mut acquired = Vec::new();
+    for i in (0..8).chain(0..8) {
+        if let Some(hold) = keys.take_first(i, || (i, acquired.len())) {
+            acquired.push(hold);
+        }
+    }
+    assert!(keys.spill.is_none());
+    for i in (8..20).chain((0..20).rev()) {
+        if let Some(hold) = keys.take_first(i, || (i, acquired.len())) {
+            acquired.push(hold);
+        }
+    }
+    assert!(keys.spill.is_some());
+    assert_eq!(acquired, (0..20).map(|i| (i, i)).collect::<Vec<_>>());
+    assert!(keys.take_first(0, || panic!("cloned a duplicate")).is_none());
+    assert!(UploadHoldKeys::default().take_first(0, || 0).is_some());
+}
+
 /// Deduplicate upload resources by pointer, retaining the first occurrence.
 /// Retirement already accounts for resource sizes; do not query GetDesc on
 /// the submitting thread solely to compute a discarded byte sum.
@@ -22096,28 +22156,10 @@ fn unique_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
 ) -> smallvec::SmallVec<[T; 8]> {
-    let mut inline = smallvec::SmallVec::<[usize; 8]>::new();
-    let mut seen = None::<FastSet<usize>>;
+    let mut keys = UploadHoldKeys::default();
     let mut unique = smallvec::SmallVec::new();
     for buffer in buffers {
-        let key = key_of(&buffer);
-        let fresh = if let Some(seen) = seen.as_mut() {
-            seen.insert(key)
-        } else if inline.contains(&key) {
-            false
-        } else if inline.len() < 8 {
-            inline.push(key);
-            true
-        } else {
-            let mut keys = FastSet::default();
-            keys.extend(inline.iter().copied());
-            keys.insert(key);
-            seen = Some(keys);
-            true
-        };
-        if fresh {
-            unique.push(buffer);
-        }
+        unique.extend(keys.take_first(key_of(&buffer), || buffer));
     }
     unique
 }
