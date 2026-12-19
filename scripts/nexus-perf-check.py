@@ -10,6 +10,9 @@ Modern pacing batches cover a different interval from throughput samples.
 They are presented separately; they cannot establish a workload-filtered p99.
 Hitches below the draw threshold are shown separately, not assumed to be
 menus or loading screens. Nested timing phases are not additive.
+Present ingress measures disjoint intervals ending at host-present entry.
+Time before the title calls present is not evidence of CPU or GPU idleness.
+Legacy logs and overlapping present calls do not have ingress measurements.
 The legacy aggregate drop metric is retained; individual counters are also
 reported so the producer-specific meaning can be checked separately.
 """
@@ -36,6 +39,19 @@ PHASES = (
     "presenter_lock_ms", "swap_resize_ms", "dlss_nr_ms", "dlssfg_ms", "heap_pass_ms",
     "pre_prep_ms", "submit_lock_ms", "settle_ms", "reflex_ms", "frame_wait_ms",
 )
+
+
+INGRESS = ("before_title_ms", "title_setup_and_ahead_ms", "held_queues_ms", "before_host_ms")
+
+
+def retain_measured_ingress(fields):
+    """Keep only complete partitions inside the reported frame interval."""
+    parts = [fields.get(k) for k in INGRESS]
+    # Each segment and the total is rounded independently to 0.1 ms.
+    # A partition ending at host entry cannot exceed the total interval.
+    if any(v is None for v in parts) or sum(parts) > fields["dt_ms"] + 0.251:
+        for k in INGRESS:
+            fields.pop(k, None)
 
 
 def median(values):
@@ -102,6 +118,7 @@ def summarize(lines, min_draws=1000):
                 fields = numeric_fields(line)
                 draws = fields.get("draws")
                 if "dt_ms" in fields and draws is not None and draws.is_integer():
+                    retain_measured_ingress(fields)
                     bucket = hitches if draws >= min_draws else low_draw_hitches
                     bucket.append(fields)
         if "larp_gpu::host::sendprep:" in line:
@@ -147,6 +164,13 @@ def summarize(lines, min_draws=1000):
             "worst": sorted(low_draw_hitches, key=lambda h: h["dt_ms"], reverse=True)[:5],
         },
         "hitch_phase_medians_ms": {k: median([h[k] for h in hitches if k in h]) for k in PHASES},
+        "present_ingress": {
+            "measured_hitches": sum(INGRESS[0] in h for h in hitches),
+            "unmeasured_hitches": sum(INGRESS[0] not in h for h in hitches),
+            "below_draw_threshold_measured_hitches": sum(INGRESS[0] in h for h in low_draw_hitches),
+            "median_ms": {k: median([h[k] for h in hitches if k in h]) for k in INGRESS},
+            "max_ms": {k: max((h[k] for h in hitches if k in h), default=None) for k in INGRESS},
+        },
         "worst_hitches": sorted(hitches, key=lambda h: h["dt_ms"], reverse=True)[:5],
         "sendprep_invariant_records": invariant_samples,
         "reported_sendprep_invariant_violations": invariant_violations,
@@ -232,6 +256,39 @@ class RegressionTests(unittest.TestCase):
         self.assertIsNone(result["hitch_phase_medians_ms"]["thin_wait_ms"])
         self.assertEqual(result["reported_sendprep_invariant_violations"], {})
         self.assertEqual(result["sendprep_invariant_records"], 0)
+
+    def test_ingress_preserves_each_stage_and_legacy_rows(self):
+        prefix = "2026-12-19T00:03:21Z WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        result = summarize([
+            prefix + "frame=12 dt_ms=1361.6 before_title_ms=1290.2 title_setup_and_ahead_ms=0.0 held_queues_ms=67.4 before_host_ms=3.0 prep_ms=20.3 draws=9593",
+            prefix + "dt_ms=1200 draws=4017 prep_ms=18.4",
+            prefix + "frame=15 dt_ms=900 before_title_ms=50 title_setup_and_ahead_ms=20 held_queues_ms=800 before_host_ms=10 draws=20",
+        ])
+        self.assertEqual(result["recorded_hitches"], 2)
+        ingress = result["present_ingress"]
+        self.assertEqual(ingress["measured_hitches"], 1)
+        self.assertEqual(ingress["unmeasured_hitches"], 1)
+        self.assertEqual(ingress["below_draw_threshold_measured_hitches"], 1)
+        self.assertEqual(ingress["median_ms"]["before_title_ms"], 1290.2)
+        self.assertEqual(ingress["max_ms"]["held_queues_ms"], 67.4)
+        self.assertEqual(ingress["median_ms"]["title_setup_and_ahead_ms"], 0.0)
+        self.assertNotIn("before_title_ms", result["worst_hitches"][1])
+        self.assertEqual(result["worst_hitches"][0]["frame"], 12)
+        self.assertEqual(result["below_draw_threshold_hitches"]["worst"][0]["held_queues_ms"], 800)
+
+    def test_ingress_ignores_overlapping_truncated_or_impossible_samples(self):
+        prefix = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        result = summarize([
+            prefix + "frame=5 dt_ms=99 before_title_ms=- title_setup_and_ahead_ms=- held_queues_ms=- before_host_ms=- draws=4000",
+            prefix + "frame=6 dt_ms=100 before_title_ms=82 held_queues_ms=1 before_host_ms=2 draws=1001",
+            prefix + "frame=7 dt_ms=150 before_title_ms=99 title_setup_and_ahead_ms=50 held_queues_ms=100 before_host_ms=1 draws=2000",
+            prefix + "frame=8 dt_ms=90.0 before_title_ms=26.7 title_setup_and_ahead_ms=26.7 held_queues_ms=26.7 before_host_ms=10.0 draws=3000",
+        ])
+        self.assertEqual(result["recorded_hitches"], 4)
+        self.assertEqual(result["present_ingress"]["measured_hitches"], 1)
+        self.assertEqual(result["present_ingress"]["unmeasured_hitches"], 3)
+        self.assertEqual(result["present_ingress"]["max_ms"]["held_queues_ms"], 26.7)
+        self.assertNotIn("held_queues_ms", result["worst_hitches"][0])
 
     def test_hitches_preserve_peaks(self):
         prefix = "2026-12-18T12:00:00Z WARN larp_gpu::host: hitch: frame interval exceeded threshold "

@@ -17743,6 +17743,23 @@ impl PresentIngress {
     }
 }
 
+struct LoggedIngressMs(Option<f64>);
+
+impl std::fmt::Display for LoggedIngressMs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ms) => write!(f, "{ms:.1}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+#[test]
+fn nexus_present_ingress_marks_unobserved_fields_instead_of_zero() {
+    assert_eq!(LoggedIngressMs(None).to_string(), "-");
+    assert_eq!(LoggedIngressMs(Some(0.0)).to_string(), "0.0");
+}
+
 #[test]
 fn nexus_present_ingress_distinguishes_before_call_from_queue_drain() {
     use std::time::{Duration, Instant};
@@ -17850,8 +17867,11 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
-                // Samples overlap across workers and nested waits. They
-                // cannot be summed or subtracted from wall-clock time.
+                // Worker timings below overlap. The four ingress fields
+                // use disjoint boundaries on the presenting thread.
+                let [before_title, title_setup_and_ahead, held_queues, before_host] = ingress
+                    .and_then(|(stamps, host)| stamps.split_ms(before, host))
+                    .map_or([None; 4], |parts| parts.map(Some));
                 tracing::warn!(
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
@@ -17885,22 +17905,14 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
-                    "hitch: frame interval exceeded threshold"
+                    "hitch: frame interval exceeded threshold frame={} before_title_ms={} \
+                     title_setup_and_ahead_ms={} held_queues_ms={} before_host_ms={}",
+                    frame,
+                    LoggedIngressMs(before_title),
+                    LoggedIngressMs(title_setup_and_ahead),
+                    LoggedIngressMs(held_queues),
+                    LoggedIngressMs(before_host),
                 );
-                if let Some((stamps, host)) = ingress
-                    && let Some([before_title, title_setup_and_ahead, held_queues, before_host]) =
-                        stamps.split_ms(before, host)
-                {
-                    tracing::warn!(
-                        frame,
-                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
-                        before_title_ms = format_args!("{before_title:.1}"),
-                        title_setup_and_ahead_ms = format_args!("{title_setup_and_ahead:.1}"),
-                        held_queues_ms = format_args!("{held_queues:.1}"),
-                        before_host_ms = format_args!("{before_host:.1}"),
-                        "NEXUS present ingress: interval split before host present"
-                    );
-                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
