@@ -238,6 +238,38 @@ struct FenceDesc {
 /// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
+/// Use the existing Play -TraceHitches opt-in; normal runs do not read clocks here.
+fn long_fence_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_THIN_TRACE_MS").is_ok_and(|value| value.trim().parse::<u64>().is_ok_and(|ms| ms > 0))
+    })
+}
+
+fn long_fence_wait(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_millis(100)
+}
+
+fn report_long_fence_wait(start: Option<std::time::Instant>, route: &'static str, mode: u8) {
+    if let Some(elapsed) = start.map(|start| start.elapsed()).filter(|elapsed| long_fence_wait(*elapsed)) {
+        tracing::warn!(
+            ?route,
+            mode,
+            thread = ?std::thread::current().id(),
+            wall_ms = elapsed.as_secs_f64() * 1000.0,
+            "NEXUS title fence wait finished (elapsed CPU wall time, may overlap rendering)"
+        );
+    }
+}
+
+#[test]
+fn nexus_title_fence_trace_ignores_short_waits() {
+    use std::time::Duration;
+    assert!(!long_fence_wait(Duration::from_micros(99_999)));
+    assert!(long_fence_wait(Duration::from_millis(100)));
+    assert!(long_fence_wait(Duration::from_secs(2)));
+}
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -248,7 +280,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
         // SAFETY: the installed detour saved the original with this ABI.
         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        let trace = long_fence_trace_enabled().then(std::time::Instant::now);
         original(obj, expected, desc, mode);
+        report_long_fence_wait(trace, "original", mode);
     };
     if obj.is_null() || desc.is_null() {
         return fallback();
@@ -292,6 +326,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     // One sample across wakes and retries, excluding spins and the original call.
     #[cfg(feature = "diagnostics")]
     let finish_wait = larp_gpu::fence::waits::start_title();
+    let trace = long_fence_trace_enabled().then(std::time::Instant::now);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -301,11 +336,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if observed == u64::MAX {
             #[cfg(feature = "diagnostics")]
             finish_wait();
+            report_long_fence_wait(trace, "native_before_fallback", mode);
             return fallback();
         }
         if fence_reached(observed, expected) {
             #[cfg(feature = "diagnostics")]
             finish_wait();
+            report_long_fence_wait(trace, "native", mode);
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {

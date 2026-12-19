@@ -93,6 +93,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod submit_priority;
 mod trace;
 use trace::RecordingTrace;
 
@@ -1761,7 +1762,8 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let threshold = if tracing && commands(&chunk).take(9).count() <= 8 { trace_us() } else { 0 };
+            let (calls, closed) = translate(back, &chunk, &self.abandoned, threshold);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -2216,9 +2218,19 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 boost_owner(rec, false);
             }
         }
+        // Keep priority inherited by the owner of the queued recording;
+        // also protect work we claim ourselves, but not the wait around it.
+        static BOOST_INLINE: OnceLock<bool> = OnceLock::new();
+        let boost_inline = demand_boost && *BOOST_INLINE.get_or_init(|| {
+            !std::env::var("LARP_THIN_SUBMITTER_BOOST")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        });
         let mut run_inline = |rec: Arc<Recording>| {
             let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
+            {
+                let _boost = submit_priority::Boost::begin(boost_inline);
+                rec.run_guarded();
+            }
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
                 inline_lists += 1;
@@ -3027,7 +3039,7 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, trace_slow_us: u64) -> (u64, bool) {
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
@@ -3038,6 +3050,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         unsafe { super::recording(list) }
     };
     for (op, w) in commands(stream) {
+        let _slow_call = (trace_slow_us != 0).then(|| trace::SlowCall::new(op, trace_slow_us));
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -5263,7 +5276,7 @@ mod upload_tests {
                     let abandoned = std::sync::atomic::AtomicBool::new(false);
 
                     barrier.wait();
-                    let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+                    let (calls, closed) = super::translate(back_this, &stream, &abandoned, 0);
                     assert_eq!(calls, 6); // RESET + 3 draws + 2 dispatches
                     assert!(!closed);
                 });
@@ -5312,7 +5325,7 @@ mod upload_tests {
             let mut back = closed_list();
             let back_this: This = (&raw mut *back).cast_const().cast();
             let abandoned = std::sync::atomic::AtomicBool::new(false);
-            let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+            let (calls, closed) = super::translate(back_this, &stream, &abandoned, 0);
             assert_eq!(calls, 1);
             assert!(!closed);
         }

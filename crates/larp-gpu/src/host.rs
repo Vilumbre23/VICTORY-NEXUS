@@ -9678,10 +9678,13 @@ fn coalesce_sends() -> bool {
 /// newest textures first and bound the scan even for a large drain.
 const MIP_SCAN: usize = 4;
 
+/// Keep common mip batches inline; large drains spill without changing order.
+type MipScratch<T> = smallvec::SmallVec<[T; 8]>;
+
 /// Keep the first resolved slot for each texture. Build the index only
 /// after the first successful insertion beyond the scan limit.
 fn mip_texture_slot<T>(
-    seen: &mut Vec<T>,
+    seen: &mut MipScratch<T>,
     index: &mut FastMap<usize, usize>,
     key: usize,
     key_of: impl Fn(&T) -> usize,
@@ -10896,7 +10899,7 @@ impl Host {
         }
         // Keep the Arc pointer identity used by the batch index (larpcity #4404).
         fn find(
-            seen: &mut Vec<Seen>,
+            seen: &mut MipScratch<Seen>,
             seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
@@ -10920,7 +10923,7 @@ impl Host {
                 },
             )
         }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut MipScratch<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
@@ -10932,9 +10935,9 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen = MipScratch::<Seen>::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
-        let mut shows = Vec::new();
+        let mut shows = MipScratch::new();
         let mut buffers: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::new();
         let mut gpu_holds: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::new();
         let mut raw_keys = UploadHoldKeys::default();
@@ -10947,7 +10950,7 @@ impl Host {
             GpuUpload { prepared: &'a crate::detile_gpu::Prepared, subresource: u32, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        let mut resolved = MipScratch::<ResolvedOp>::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
@@ -10984,15 +10987,16 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut barriers = MipScratch::new();
+                let mut wave_state = MipScratch::with_capacity(seen.len());
+                wave_state.resize(seen.len(), None);
+                let mut wave_touched = MipScratch::<usize>::new();
+                let mut wave_ops = MipScratch::<ResolvedOp>::new();
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
-                                  wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                                  wave_touched: &mut MipScratch<usize>,
+                                  wave_ops: &mut MipScratch<ResolvedOp>,
+                                  barriers: &mut MipScratch<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
                     }
@@ -11127,7 +11131,7 @@ impl Host {
             hosted.set_sent(number);
         }
         crate::texevents::handles_sent(&shows);
-        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        let handles: MipScratch<u64> = shows.iter().map(|(handle, _)| *handle).collect();
         // Publish the card reads only after ExecuteCommandLists, including
         // when this prelude is coalesced with a later graphics submission.
         if let Some(batch) = coalesce.as_deref_mut() {
@@ -22289,11 +22293,11 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod mip_texture_tests {
-    use super::{FastMap, MIP_SCAN, mip_texture_slot};
+    use super::{FastMap, MIP_SCAN, MipScratch, mip_texture_slot};
 
     #[test]
-    fn mip_slots_survive_failed_resolutions_and_index_growth() {
-        let mut seen = Vec::new();
+    fn nexus_mip_slots_survive_failed_resolutions_and_index_growth() {
+        let mut seen = MipScratch::new();
         let mut index = FastMap::default();
         let key = |i: usize| (i + 3) * 64;
         let key_of = |value: &usize| *value;
@@ -22308,6 +22312,7 @@ mod mip_texture_tests {
             }
             let slot = mip_texture_slot(&mut seen, &mut index, k, key_of, || Some(k));
             assert_eq!(slot, Some(i));
+            assert_eq!(seen.spilled(), i >= 8);
             if i >= MIP_SCAN {
                 assert_eq!(index.len(), i + 1);
             }
@@ -22316,6 +22321,18 @@ mod mip_texture_tests {
                 let slot = mip_texture_slot(&mut seen, &mut index, key(j), key_of, duplicate);
                 assert_eq!(slot, Some(j));
             }
+        }
+    }
+
+    #[test]
+    fn nexus_mip_wave_scratch_preserves_order_after_spill_and_reuse() {
+        let mut wave = MipScratch::new();
+        for n in [0, 1, 7, 8, 9, 32, 3, 0] {
+            let expected: Vec<_> = (0..n).map(|i| (i * 37) % 43).collect();
+            wave.extend(expected.iter().copied());
+            assert_eq!(wave.as_slice(), expected.as_slice());
+            assert_eq!(wave.drain(..).collect::<Vec<_>>(), expected);
+            assert!(wave.is_empty());
         }
     }
 }
