@@ -4389,13 +4389,130 @@ impl<T> Default for Picks<T> {
     }
 }
 
+/// Endpoint multiset for views of one copy. A full heap pass can encounter
+/// thousands of independent copies. One distinct endpoint is kept inline;
+/// overlapping views promote only when they introduce a different endpoint.
+enum SpanEndpoints {
+    Empty,
+    One(u64, u32),
+    Many(std::collections::BTreeMap<u64, u32>),
+}
+
+impl SpanEndpoints {
+    fn add(&mut self, endpoint: u64) {
+        match self {
+            Self::Empty => *self = Self::One(endpoint, 1),
+            Self::One(old, count) if *old == endpoint => *count += 1,
+            Self::One(old, count) => {
+                *self = Self::Many(std::collections::BTreeMap::from([(*old, *count), (endpoint, 1)]));
+            }
+            Self::Many(tree) => *tree.entry(endpoint).or_default() += 1,
+        }
+    }
+
+    /// Reports only removal of the last reference at this endpoint.
+    fn remove(&mut self, endpoint: u64) -> bool {
+        match self {
+            Self::One(old, count) if *old == endpoint => {
+                *count -= 1;
+                if *count != 0 {
+                    return false;
+                }
+                *self = Self::Empty;
+                true
+            }
+            Self::Many(tree) => {
+                let Some(count) = tree.get_mut(&endpoint) else { return false };
+                *count -= 1;
+                if *count != 0 {
+                    return false;
+                }
+                tree.remove(&endpoint);
+                // Keep the tree when it falls back to one distinct endpoint:
+                // hot slots can oscillate across this boundary every frame.
+                if tree.is_empty() {
+                    *self = Self::Empty;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn min(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::One(endpoint, _) => Some(*endpoint),
+            Self::Many(tree) => tree.first_key_value().map(|(&endpoint, _)| endpoint),
+        }
+    }
+
+    fn max(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::One(endpoint, _) => Some(*endpoint),
+            Self::Many(tree) => tree.last_key_value().map(|(&endpoint, _)| endpoint),
+        }
+    }
+}
+
+#[test]
+fn nexus_heap_span_endpoints_keep_single_copy_inline_and_count_repeated_views() {
+    let mut edges = SpanEndpoints::One(100, 1);
+    edges.add(100);
+    assert!(matches!(edges, SpanEndpoints::One(100, 2)));
+    assert!(!edges.remove(100));
+    assert!(matches!(edges, SpanEndpoints::One(100, 1)));
+    edges.add(125);
+    edges.add(90);
+    assert_eq!((edges.min(), edges.max()), (Some(90), Some(125)));
+    assert!(edges.remove(90));
+    assert!(edges.remove(125));
+    assert_eq!((edges.min(), edges.max()), (Some(100), Some(100)));
+    assert!(!edges.remove(42));
+    assert!(edges.remove(100));
+    assert!(edges.is_empty());
+}
+
+#[test]
+fn nexus_heap_span_endpoints_match_btree_under_mixed_replacements() {
+    use std::collections::BTreeMap;
+    let mut edges = SpanEndpoints::Empty;
+    let mut tree = BTreeMap::new();
+    let mut state = 9u32;
+    for _ in 0..20_000 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let key = u64::from((state >> 25) & 31);
+        if state >> 30 == 0 {
+            edges.add(key);
+            *tree.entry(key).or_insert(0u32) += 1;
+        } else {
+            let last = tree.get_mut(&key).is_some_and(|n| {
+                *n -= 1;
+                *n == 0
+            });
+            if last {
+                tree.remove(&key);
+            }
+            assert_eq!(edges.remove(key), last);
+        }
+        assert_eq!(edges.is_empty(), tree.is_empty());
+        assert_eq!(edges.min(), tree.keys().next().copied());
+        assert_eq!(edges.max(), tree.keys().next_back().copied());
+    }
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    from: SpanEndpoints,
+    to: SpanEndpoints,
     min_from: u64,
     max_to: u64,
 }
@@ -4529,32 +4646,18 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
-                    }
-                }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
-                    }
-                }
+                let from_removed = span.from.remove(*from);
+                let to_removed = span.to.remove(*to);
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                     self.published = None;
                 } else {
                     if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
+                        span.min_from = span.from.min().unwrap();
                         self.published = None;
                     }
                     if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
+                        span.max_to = span.to.max().unwrap();
                         self.published = None;
                     }
                 }
@@ -4577,8 +4680,8 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
+                span.from.add(*from);
+                span.to.add(*to);
                 if *from < span.min_from {
                     span.min_from = *from;
                     self.published = None;
@@ -4588,14 +4691,13 @@ impl<T> Picks<T> {
                     self.published = None;
                 }
             } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
-                self.spans.insert(
-                    key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
-                );
+                self.spans.insert(key, Span {
+                    shadow: shadow.clone(),
+                    from: SpanEndpoints::One(*from, 1),
+                    to: SpanEndpoints::One(*to, 1),
+                    min_from: *from,
+                    max_to: *to,
+                });
                 self.published = None;
             }
             self.views += 1;
