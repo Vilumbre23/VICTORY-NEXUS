@@ -82,7 +82,31 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// One intrusive reference to the title heap. Keeping only its host D3D12
+/// heap is not sufficient: the view records are owned by the title heap.
+pub(crate) struct HeapLease(std::num::NonZeroUsize);
+
+impl HeapLease {
+    pub(crate) fn heap(&self) -> &Heap {
+        // The reference is retained until our Drop.
+        heap(self.0.get() as This)
+    }
+}
+
+impl Drop for HeapLease {
+    fn drop(&mut self) {
+        object::release_boxed::<Heap>(self.0.get() as This);
+    }
+}
+
 impl Heap {
+    /// Retain a live title heap while a recording carries a deferred pass.
+    pub(crate) fn retain_for_heap_pass(&self) -> HeapLease {
+        let this = std::ptr::from_ref(&self.object);
+        object::add_ref(this);
+        HeapLease(std::num::NonZeroUsize::new(this as usize).expect("a Heap reference is non-null"))
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -158,6 +182,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_deferred_descriptor_pass_retains_the_title_heap() {
+    let heap = test_view_heap();
+    let borrowed = heap.retain_for_heap_pass();
+    let raw = Box::into_raw(heap).cast::<Object>();
+    object::add_ref(raw);
+    assert_eq!(object::release_boxed::<Heap>(raw), 1);
+    assert_eq!(std::ptr::from_ref(borrowed.heap()).cast::<Object>(), raw.cast_const());
+    assert_eq!(borrowed.heap().handle(17), Some(17 * 32));
+    drop(borrowed);
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:

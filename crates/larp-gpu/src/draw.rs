@@ -516,6 +516,29 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+fn nexus_deferred_descriptor_pass_keeps_its_heap_when_the_list_rebinds() {
+    let original = crate::descriptor::test_view_heap();
+    let replacement = crate::descriptor::test_view_heap();
+    let old = Box::into_raw(original).cast::<crate::object::Object>();
+    let new = Box::into_raw(replacement).cast::<crate::object::Object>();
+    crate::object::add_ref(old);
+    crate::object::add_ref(new);
+
+    let mut state = Box::<State>::default();
+    state.set_heaps(&[old]);
+    state.owe_heap_pass(7, crate::descriptor::heap(old));
+    state.set_heaps(&[new]);
+    assert!(std::ptr::eq(state.heap_pass_heap.as_ref().unwrap().heap(), crate::descriptor::heap(old)));
+
+    // The list's deferred pass is now the only owner of the first heap.
+    assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(old), 1);
+    assert_eq!(state.heap_pass_heap.as_ref().unwrap().heap().handle(17), Some(17 * 32));
+    drop(state);
+    assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(new), 0);
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -524,10 +547,16 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     if defer_wait() {
         let second = crate::host::host().unwrap().new_list().unwrap();
         let mut waiting = Box::<State>::default();
-        waiting.set_heaps(&[std::ptr::from_ref(heaps[0].as_ref()).cast()]);
+        let original = std::ptr::from_ref(heaps[0].as_ref()).cast();
+        // The fixture Box supplies a baseline title reference; the deferred
+        // pass will hold another until the list settles.
+        crate::object::add_ref(original);
+        waiting.set_heaps(&[original]);
         let running = HEAP_PASS.running.lock().unwrap();
         assert!(waiting.heap_buffers(&second).is_some());
         assert_ne!(waiting.heap_pass_owed, 0);
+        waiting.set_heaps(&[std::ptr::from_ref(heaps[1].as_ref()).cast()]);
+        assert!(std::ptr::eq(waiting.heap_pass_heap.as_ref().unwrap().heap(), heaps[0].as_ref()));
         drop(running);
         waiting.settle_before_close(&second);
         assert_eq!(waiting.heap_pass_owed, 0);
@@ -803,8 +832,8 @@ pub(crate) struct State {
     promoted_stage_cache: PromotedStageCache,
     /// Highest heap pass stamp this list part must observe before close.
     pub(crate) heap_pass_owed: u64,
-    /// View heap handle captured when this list part owed a heap pass.
-    heap_pass_heap: usize,
+    /// Owns the view heap that this list part actually asked to refresh.
+    heap_pass_heap: Option<crate::descriptor::HeapLease>,
     /// Indices in the current pass's spans requiring notes outside the batch lock.
     heap_use_notes: smallvec::SmallVec<[usize; 16]>,
 }
@@ -5581,7 +5610,7 @@ impl State {
         bundle_records.clear();
         promoted_stage_cache.invalidate();
         *heap_pass_owed = 0;
-        *heap_pass_heap = 0;
+        *heap_pass_heap = None;
         heap_use_notes.clear();
     }
 
@@ -7517,15 +7546,19 @@ impl State {
         match HEAP_PASS.turn(stamp, !defer_wait()) {
             PassTurn::Done => {}
             PassTurn::Owed => {
-                self.heap_pass_owed = self.heap_pass_owed.max(stamp);
-                if self.heaps[0] != 0 {
-                    self.heap_pass_heap = self.heaps[0];
-                }
+                self.owe_heap_pass(stamp, heap);
                 HEAP_PASS_OWED.fetch_add(1, Ordering::Relaxed);
             }
             PassTurn::Run(pass) => self.run_heap_pass(list, heap, host, pass),
         }
         Some(gpu)
+    }
+
+    fn owe_heap_pass(&mut self, stamp: u64, heap: &crate::descriptor::Heap) {
+        if self.heap_pass_heap.is_none() || stamp > self.heap_pass_owed {
+            self.heap_pass_heap = Some(heap.retain_for_heap_pass());
+            self.heap_pass_owed = stamp;
+        }
     }
 
     /// Settle while this part is still open. A previous owner may have
@@ -7537,19 +7570,15 @@ impl State {
         if owed == 0 || HEAP_PASS.completed.load(Ordering::Acquire) >= owed {
             return;
         }
+        let Some(owed_heap) = owed_heap else { return };
         let started = std::time::Instant::now();
         let turn = HEAP_PASS.turn(owed, true);
         HEAP_PASS_SETTLE_WAITS.fetch_add(1, Ordering::Relaxed);
         HEAP_PASS_SETTLE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let heap_this = if self.heaps[0] != 0 {
-            self.heaps[0]
-        } else {
-            owed_heap
-        };
-        if let PassTurn::Run(pass) = turn
-            && heap_this != 0
-        {
-            let heap = crate::descriptor::heap(heap_this as This);
+        // The currently-bound heap can differ after SetDescriptorHeaps.
+        // It cannot substitute for the heap referenced by already-recorded work.
+        if let PassTurn::Run(pass) = turn {
+            let heap = owed_heap.heap();
             if let Some(host) = heap.host() {
                 self.run_heap_pass(list, heap, host, pass);
             }
