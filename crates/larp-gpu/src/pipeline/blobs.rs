@@ -592,20 +592,45 @@ impl BlobSource {
     }
 }
 
+// The driver only borrows the bytes during CreatePipelineState. Keep the
+// validated disk record alive across that call instead of allocating a
+// second multi-MiB buffer and copying the payload into an Arc.
+enum BlobBytes {
+    Queued(Arc<[u8]>),
+    Record(Vec<u8>),
+}
+
+impl BlobBytes {
+    fn parts(&self) -> (&[u8], BlobSource) {
+        match self {
+            Self::Queued(bytes) => (bytes, BlobSource::Queued),
+            Self::Record(bytes) => (&bytes[HEADER..], BlobSource::Disk),
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>, BlobSource),
+    Blob(BlobBytes),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+fn disk_record(bytes: Vec<u8>) -> Found {
+    if validated_payload(&bytes).is_some() {
+        Found::Blob(BlobBytes::Record(bytes))
+    } else {
+        Found::Damaged
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone(), BlobSource::Queued);
+        return Found::Blob(BlobBytes::Queued(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -614,8 +639,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
+        Ok(bytes) => disk_record(bytes),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -687,6 +711,10 @@ impl Timed {
         self.0[0].load(Relaxed)
     }
 
+    fn total_us(&self) -> u64 {
+        self.0[1].load(Relaxed)
+    }
+
     /// "<n> in <total> ms, longest <longest> ms".
     fn text(&self) -> String {
         let ms = |i: usize| self.0[i].load(Relaxed) as f64 / 1e3;
@@ -702,6 +730,9 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
+    // Successful uncached creations, distinct from failed attempts.
+    made_on_miss: AtomicU64,
+    made_on_repair: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
     /// failed; `GetCachedBlob` calls that failed.
     written: AtomicU64,
@@ -733,6 +764,8 @@ impl Counts {
         Self {
             absent: AtomicU64::new(0),
             damaged: AtomicU64::new(0),
+            made_on_miss: AtomicU64::new(0),
+            made_on_repair: AtomicU64::new(0),
             written: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
             write_failed: AtomicU64::new(0),
@@ -825,11 +858,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob, source) => {
+        Found::Blob(bytes) => {
+            let (blob, source) = bytes.parts();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -884,6 +918,8 @@ pub(super) fn pipeline(
         create(Attempt { name, cached: None })?
     };
     COUNTS.without[kind].add(created.elapsed());
+    let outcome = if replace { &COUNTS.made_on_repair } else { &COUNTS.made_on_miss };
+    outcome.fetch_add(1, Relaxed);
     MADE.fetch_add(1, Relaxed);
     crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
@@ -1325,6 +1361,15 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         shader_misses = summary.shader_misses,
         shader_store_failures = summary.shader_store_failures,
         loaded_with_blob = summary.loaded_with_blob,
+        disk_accepted = DISK_LOADED.load(Relaxed),
+        skipped_with_blob = PASSED_OVER.load(Relaxed),
+        made_on_miss = COUNTS.made_on_miss.load(Relaxed),
+        made_on_repair = COUNTS.made_on_repair.load(Relaxed),
+        // Worker totals overlap. They are not elapsed startup time.
+        blob_read_worker_us = COUNTS.read.total_us(),
+        blob_create_worker_us = COUNTS.with_blob.iter().map(Timed::total_us).sum::<u64>(),
+        uncached_create_worker_us = COUNTS.without.iter().map(Timed::total_us).sum::<u64>(),
+        accepted_blob_bytes = COUNTS.blob_bytes.iter().map(|b| b.load(Relaxed)).sum::<u64>(),
         made_without = summary.made_without,
         no_entry = summary.no_entry,
         damaged = summary.damaged,
@@ -1394,6 +1439,7 @@ pub(crate) fn end() {
     } else {
         tracing::info!("pipeline cache: shutdown writer queue drained");
     }
+    report_cache_reuse("shutdown");
     say("the end");
 }
 
@@ -1482,6 +1528,28 @@ mod tests {
     }
 
     #[test]
+    fn nexus_disk_record_borrows_validated_payload_and_preserves_queued_bytes() {
+        for len in [1, 32, 65537, 4 * 1024 * 1024] {
+            let data = vec![0x43; len];
+            let mut record = header(&data).to_vec();
+            record.extend_from_slice(&data);
+            let start = record[HEADER..].as_ptr();
+            let Found::Blob(blob) = disk_record(record) else { panic!("valid record rejected") };
+            let (payload, source) = blob.parts();
+            assert!(matches!(source, BlobSource::Disk));
+            assert_eq!(payload.as_ptr(), start);
+            assert_eq!(payload, data);
+            let queued = BlobBytes::Queued(Arc::from(&data[..]));
+            assert_eq!(queued.parts().0, data);
+            let mut corrupt = header(&data).to_vec();
+            corrupt.extend_from_slice(&data);
+            corrupt[HEADER] ^= 1;
+            assert!(matches!(disk_record(corrupt), Found::Damaged));
+        }
+        assert!(matches!(disk_record(vec![0; HEADER]), Found::Damaged));
+    }
+
+    #[test]
     fn queued_loads_are_not_disk_loads() {
         let loaded = AtomicU64::new(0);
         let disk = AtomicU64::new(0);
@@ -1505,7 +1573,7 @@ mod tests {
         });
         QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
         let refused = REFUSED.lock().unwrap().remove(&code.0);
-        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(matches!(source, Found::Blob(BlobBytes::Queued(_))));
         assert!(result.is_err());
         assert_eq!(refused, Some(1));
         assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
