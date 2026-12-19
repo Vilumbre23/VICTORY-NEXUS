@@ -2444,7 +2444,10 @@ pub fn prepare_recorded_pipelines() -> Result<(), String> {
     set_worker_phase(&HOLD, false);
     // Flush even if a record was missing or refused; the useful work is
     // still needed at the next launch. No title/save operation is involved.
+    let canaries = crate::shader_cache::finish_canaries();
     let flushed = super::blobs::finish_offline();
+    let checked = canaries?;
+    tracing::info!(checked, "NEXUS offline translation checks completed");
     let report = report?;
     if report.listed == 0 || report.queued == 0 {
         return Err("no recorded pipeline descriptions were available; keep the existing cache/history".into());
