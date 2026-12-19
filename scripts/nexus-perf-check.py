@@ -88,6 +88,8 @@ def elapsed_s(start, end):
 def summarize(lines, min_draws=1000):
     windows, hitches, low_draw_hitches, pacing = [], [], [], []
     heap_passes, slow_work, checkpoints = [], [], {}
+    slow_presents, relay_fences = [], []
+    presents_by_frame, hitch_sessions = {}, {}
     build_at = queued_at = finished_at = None
     startup_kind = None
     builds = 0
@@ -124,6 +126,23 @@ def summarize(lines, min_draws=1000):
             phase = re.search(r"\bphase=([A-Za-z]+)", line)
             if "frame" in row:
                 slow_work.append(dict(row, phase=phase[1] if phase else "ThinSubmission"))
+        if "larp_gpu::host: NEXUS slow DXGI Present returned" in line:
+            row = numeric_fields(line)
+            result = re.search(r"\bhresult=(-?\d{1,10})(?=\s|$)", line)
+            fence = re.search(r"\bgraphics_completed=Some\((\d{1,20})\)", line)
+            if "ms" in row and "frame" in row and row["frame"].is_integer():
+                row["hresult"] = int(result[1]) if result else None
+                row["graphics_completed"] = int(fence[1]) if fence else None
+                slow_presents.append(row)
+                presents_by_frame.setdefault((builds, row["frame"]), []).append(row)
+        if "larp_gpu::host: NEXUS relay fence snapshot after slow wait" in line:
+            row = numeric_fields(line)
+            fence = re.search(r"\bcompleted=Some\((\d{1,20})\)", line)
+            if {"ms", "queue", "target"} <= row.keys():
+                row["completed"] = int(fence[1]) if fence else None
+                # Relay events are asynchronous and have no frame token.
+                # Keep them separate instead of matching on nearby timestamps.
+                relay_fences.append(row)
         if "larp_gpu::host:" in line:
             p = PACING.search(line)
             if p:
@@ -167,6 +186,7 @@ def summarize(lines, min_draws=1000):
                     retain_measured_ingress(fields)
                     bucket = hitches if draws >= min_draws else low_draw_hitches
                     bucket.append(fields)
+                    hitch_sessions[id(fields)] = builds
         if "larp_gpu::host::sendprep:" in line:
             fields = numeric_fields(line.replace(";", " "))
             observed = {k: v for k, v in fields.items() if k in ("order_violations", "sent_with_unsent_dependency") and v >= 0 and v.is_integer()}
@@ -189,6 +209,9 @@ def summarize(lines, min_draws=1000):
         passes = [r for r in heap_passes if r.get("frame") == frame]
         if passes:
             hitch["slow_heap_passes"] = passes
+        returns = presents_by_frame.get((hitch_sessions[id(hitch)], frame))
+        if returns:
+            hitch["present_returns"] = returns[:8]
     return {
         "startup": {
             "kind": startup_kind,
@@ -203,6 +226,14 @@ def summarize(lines, min_draws=1000):
             "positive_pso_wait": sum(h.get("pso_wait_ms", 0) > 0 for h in all_hitches),
         },
         "logged_slow_heap_passes": len(heap_passes),
+        "slow_dxgi_present_returns": {
+            "logged_count": len(slow_presents),
+            "longest": sorted(slow_presents, key=lambda row: row["ms"], reverse=True)[:5],
+        },
+        "slow_relay_fence_waits": {
+            "logged_count": len(relay_fences),
+            "longest": sorted(relay_fences, key=lambda row: row["ms"], reverse=True)[:5],
+        },
         "present_pacing_unfiltered": {
             "batches": len(pacing_batches),
             "invalid_batches": invalid_batches,
@@ -284,6 +315,21 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(result["checkpoints"]["drain"]["skipped_with_blob"], 20)
         self.assertIsNone(summarize(log[:-1])["startup"]["queue_to_drain_s"])
         self.assertIsNone(summarize(log + log)["startup"])
+
+    def test_present_returns_pair_only_with_the_same_session_and_frame(self):
+        token = "vodka: VODKA-BUILD-ID:test;"
+        present = ("larp_gpu::host: NEXUS slow DXGI Present returned "
+                   "frame=42 hresult=-2005270523 graphics_completed=Some(198) ms=3200")
+        hitch = "larp_gpu::host: hitch: frame interval exceeded threshold frame=42 draws=6000 dt_ms="
+        relay = "larp_gpu::host: NEXUS relay fence snapshot after slow wait queue=2 target=203 completed=None ms=1332"
+        report = summarize([token, present, relay, hitch + "3233", token, hitch + "3600"], 5000)
+        older, newer = report["worst_hitches"][1], report["worst_hitches"][0]
+        self.assertNotIn("present_returns", newer)
+        self.assertEqual(older["present_returns"][0]["graphics_completed"], 198)
+        self.assertEqual(older["present_returns"][0]["hresult"], -2005270523)
+        self.assertNotIn("relay", older)
+        self.assertIsNone(report["slow_relay_fence_waits"]["longest"][0]["completed"])
+        self.assertEqual(summarize([hitch + "1300"])["slow_dxgi_present_returns"]["logged_count"], 0)
 
     def test_hitch_observations_keep_overlap_and_unknowns(self):
         result = summarize([
