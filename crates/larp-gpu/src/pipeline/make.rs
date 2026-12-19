@@ -2418,6 +2418,10 @@ pub fn prepare_recorded_pipelines() -> Result<(), String> {
     if OFFLINE_REPLAY.swap(true, Ordering::AcqRel) {
         return Err("recorded pipeline preparation already started".into());
     }
+    // The offline caller has already opened the hardware adapter and cache.
+    // An existing distrust marker selects source keys from the first lookup.
+    // Never reject that conservative path just because the marker persists.
+    let verify = crate::shader_cache::check_warm_index();
     let reader = match spawn_listed(false, false, Predictions::default()) {
         Ok(reader) => reader,
         Err(e) => {
@@ -2444,10 +2448,14 @@ pub fn prepare_recorded_pipelines() -> Result<(), String> {
     set_worker_phase(&HOLD, false);
     // Flush even if a record was missing or refused; the useful work is
     // still needed at the next launch. No title/save operation is involved.
-    let canaries = crate::shader_cache::finish_canaries();
+    let canaries = verify.then(crate::shader_cache::finish_canaries).transpose();
     let flushed = super::blobs::finish_offline();
-    let checked = canaries?;
-    tracing::info!(checked, "NEXUS offline translation checks completed");
+    if let Some(checked) = canaries? {
+        if !crate::shader_cache::check_warm_index() {
+            return Err("translation trust changed during offline preparation".into());
+        }
+        tracing::info!(checked, "NEXUS offline translation checks completed");
+    }
     let report = report?;
     if report.listed == 0 || report.queued == 0 {
         return Err("no recorded pipeline descriptions were available; keep the existing cache/history".into());

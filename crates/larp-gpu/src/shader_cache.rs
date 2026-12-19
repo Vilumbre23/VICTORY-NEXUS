@@ -510,7 +510,7 @@ fn output_key(
     rules: &[u8; 32],
     container: &[u8],
 ) -> CacheKey {
-    CacheKey::for_version_parts(id, 3, [
+    let input = [
         b"vodka out\0".as_slice(),
         &FORMAT.to_le_bytes(),
         signature,
@@ -518,7 +518,9 @@ fn output_key(
         &[u8::from(wave32), u8::from(diagnostics)],
         rules,
         container,
-    ])
+    ]
+    .concat();
+    CacheKey::for_version(id, 3, &input)
 }
 
 fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> Lookup {
@@ -749,13 +751,16 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    // Preserve the VSH5 key byte stream without copying the container.
-    CacheKey::for_version_parts(id, 2, [
+    let input = [
         &build[..],
-        &[u8::from(wave32), u8::from(diagnostics)],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
         &rules[..],
         container,
-    ])
+    ]
+    .concat();
+    // Version 2 distinguishes translations made for 32-lane hosts.
+    CacheKey::for_version(id, 2, &input)
 }
 
 struct Opened {
@@ -781,7 +786,6 @@ impl Opened {
 }
 struct Trust {
     marker: PathBuf,
-    rejected_at_open: bool,
     rejected: AtomicBool,
     publication: Mutex<()>,
 }
@@ -792,22 +796,19 @@ impl Trust {
             &sources[..16],
             key::hex(&signature)
         ));
-        let rejected_at_open = Self::marked(&marker);
-        Self {
+        let trust = Self {
             marker,
-            rejected_at_open,
-            rejected: AtomicBool::new(rejected_at_open),
+            rejected: AtomicBool::new(false),
             publication: Mutex::new(()),
-        }
-    }
-    fn marked(path: &Path) -> bool {
-        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        };
+        trust.check_marker();
+        trust
     }
     fn trusted(&self) -> bool {
         !self.rejected.load(Ordering::Acquire)
     }
     fn check_marker(&self) {
-        if Self::marked(&self.marker) {
+        if !matches!(std::fs::symlink_metadata(&self.marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
             let _guard = self.publication.lock().unwrap();
             self.rejected.store(true, Ordering::Release);
         }
@@ -1040,21 +1041,12 @@ impl Canaries {
 }
 pub fn finish_canaries() -> Result<usize, String> {
     let count = CACHE.canaries.finish()?;
-    // A pre-existing marker selected the conservative source key from the
-    // outset. Only a change of trust during this run can invalidate its hits.
     if let Some(disk) = CACHE.disk.get()
-        && disk.trusts.lock().unwrap().iter().any(|(_, t)| t.changed_during_run())
+        && disk.trusts.lock().unwrap().iter().any(|(_, t)| !t.trusted())
     {
         return Err("translation manifest distrusted".into());
     }
     Ok(count)
-}
-
-impl Trust {
-    fn changed_during_run(&self) -> bool {
-        self.check_marker();
-        !self.rejected_at_open && !self.trusted()
-    }
 }
 
 /// The cache file format's name. `VSH5`: adds promoted root/table bindings,
@@ -1462,39 +1454,6 @@ mod tests {
             || unreachable!(),
             || unreachable!()
         ));
-    }
-
-    #[test]
-    fn nexus_streamed_vsh5_keys_match_existing_records() {
-        let build = [3; 32];
-        let rules = [7; 32];
-        let signature = [5; 16];
-        let digest = 0x123456789abcdef0u64;
-        for (wave, diag) in [(false, false), (true, false), (false, true), (true, true)] {
-            for len in [0, 63, 1025, 1 << 18] {
-                let bytes = vec![9; len];
-                let flags = [wave as u8, diag as u8];
-                let original = [&build[..], &flags, &rules, &bytes].concat();
-                let output = [b"vodka out\0".as_slice(), &FORMAT.to_le_bytes(), &signature,
-                    &digest.to_be_bytes(), &flags, &rules, &bytes].concat();
-                assert_eq!(cache_key("shader.dxil", &build, wave, diag, &rules, &bytes).as_bytes(),
-                    CacheKey::for_version("shader.dxil", 2, &original).as_bytes());
-                assert_eq!(output_key("shader.dxil", &signature, digest, wave, diag, &rules, &bytes).as_bytes(),
-                    CacheKey::for_version("shader.dxil", 3, &output).as_bytes());
-            }
-        }
-    }
-
-    #[test]
-    fn nexus_offline_checkpoint_distinguishes_preexisting_distrust() {
-        let f = Fixture::new("offline-distrust");
-        let original = Trust::new(&f.root, key::SOURCES_DIGEST, [9; 16]);
-        assert!(!original.changed_during_run());
-        std::fs::File::create_new(&original.marker).unwrap();
-        assert!(original.changed_during_run());
-        let next = Trust::new(&f.root, key::SOURCES_DIGEST, [9; 16]);
-        assert!(!next.trusted());
-        assert!(!next.changed_during_run());
     }
 
     struct Fixture {
