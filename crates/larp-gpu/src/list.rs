@@ -475,12 +475,66 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
         .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
 }
 
+// NeoVI ac9753a uses a membership bitmap here. Keep the existing
+// allocation-free identity path and keep ordinary partial batches inline.
+enum RanLists {
+    Prefix(usize),
+    Bitmap(smallvec::SmallVec<[u64; 2]>),
+}
+
+impl RanLists {
+    fn new(list_count: usize, ran: &[usize]) -> Self {
+        if ran.iter().copied().enumerate().all(|(i, index)| i == index) {
+            return Self::Prefix(ran.len().min(list_count));
+        }
+        let mut bits = smallvec::SmallVec::new();
+        bits.resize(list_count.div_ceil(64), 0u64);
+        for &i in ran.iter().filter(|&&i| i < list_count) {
+            bits[i / 64] |= 1u64 << (i % 64);
+        }
+        Self::Bitmap(bits)
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        match self {
+            Self::Prefix(end) => i < *end,
+            Self::Bitmap(bits) => bits.get(i / 64).is_some_and(|word| word & (1u64 << (i % 64)) != 0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod nexus_ran_lists_tests {
+    use super::RanLists;
+
+    #[test]
+    fn nexus_ran_lists_prefix_and_empty_require_no_bitmap() {
+        assert!(matches!(RanLists::new(4, &[]), RanLists::Prefix(0)));
+        assert!(matches!(RanLists::new(6, &[0, 1, 2]), RanLists::Prefix(3)));
+        assert!(matches!(RanLists::new(2, &[0, 1, 2]), RanLists::Prefix(2)));
+    }
+
+    #[test]
+    fn nexus_ran_lists_handles_repeats_holes_and_word_boundaries() {
+        for count in [0, 1, 63, 64, 65, 127, 128, 129, 257] {
+            let ran = [128, 4, 4, 64, 63, 0, 255, usize::MAX];
+            let index = RanLists::new(count, &ran);
+            for i in 0..count {
+                assert_eq!(index.contains(i), ran.contains(&i), "count={count}, slot={i}");
+            }
+            assert!(!index.contains(count));
+            assert!(!index.contains(usize::MAX));
+        }
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let ran = RanLists::new(lists.len(), ran);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -492,9 +546,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        // Identity order is common. Repeated or partial lists still
-        // require the full membership check on a positional miss.
-        if ran.get(i) != Some(&i) && !ran.contains(&i) {
+        if !ran.contains(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
