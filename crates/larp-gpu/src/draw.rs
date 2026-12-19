@@ -1435,38 +1435,61 @@ struct FedTableSrvEntry {
     shadow: bool,
 }
 
+type FedTableSrvKey = (usize, u64, u32);
+
+// Keep repeated collisions from creating new descriptor slots in the same
+// list. Bound retained storage and leave the common no-collision path inline.
+const FED_TABLE_SRV_SPILL_CAP: usize = 512;
+
 struct FedTableSrvCache {
     entries: [FedTableSrvEntry; 256],
+    spill: crate::host::FastMap<FedTableSrvKey, FedTableSrvEntry>,
     epoch: u16,
 }
 
 impl Default for FedTableSrvCache {
     fn default() -> Self {
-        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1 }
+        Self { entries: [FedTableSrvEntry::default(); 256], spill: Default::default(), epoch: 1 }
     }
 }
 
 impl FedTableSrvCache {
     #[inline]
-    fn index((heap, at, len): (usize, u64, u32)) -> usize {
+    fn index((heap, at, len): FedTableSrvKey) -> usize {
         let key = at ^ (heap as u64).rotate_left(23) ^ u64::from(len).rotate_left(41);
         (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
     }
 
     #[inline]
-    fn get(&self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
-        let e = &self.entries[Self::index(key)];
-        (e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow))
-            .then_some((e.slot, e.bias))
+    fn get(&self, key: FedTableSrvKey, in_bundle: bool) -> Option<(u32, u32)> {
+        let first = &self.entries[Self::index(key)];
+        let entry = if first.epoch == self.epoch && (first.heap, first.at, first.len) == key {
+            first
+        } else {
+            self.spill.get(&key)?
+        };
+        (!in_bundle || entry.shadow).then_some((entry.slot, entry.bias))
     }
 
     #[inline]
-    fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+    fn insert(&mut self, key: FedTableSrvKey, slot: u32, bias: u32, shadow: bool) {
+        let index = Self::index(key);
+        let old = self.entries[index];
+        let old_key = (old.heap, old.at, old.len);
+        // A replacement, especially a newly shadowed bundle view, must
+        // never leave the previous descriptor reachable by the same key.
+        if !self.spill.is_empty() {
+            self.spill.remove(&key);
+        }
+        if old.epoch == self.epoch && old_key != key && self.spill.len() < FED_TABLE_SRV_SPILL_CAP {
+            self.spill.insert(old_key, old);
+        }
         let (heap, at, len) = key;
-        self.entries[Self::index(key)] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
+        self.entries[index] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
     }
 
     fn clear(&mut self) {
+        self.spill.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.entries.fill(FedTableSrvEntry::default());
@@ -16228,7 +16251,7 @@ mod promoted_stage_cache_tests {
     ];
 
     #[test]
-    fn fed_table_srv_cache_l1_reuses_and_invalidates_on_epoch_and_rollback() {
+    fn nexus_fed_table_srv_cache_reuses_and_invalidates_on_epoch_and_rollback() {
         let mut state = State::default();
         state.begin_raw_list(1);
         let key = (7, 0x1004, 64);
@@ -16243,10 +16266,16 @@ mod promoted_stage_cache_tests {
         let other = (1..).map(|i| (7, key.1 + i * 16, 64))
             .find(|&k| FedTableSrvCache::index(k) == FedTableSrvCache::index(key)).unwrap();
         cache.insert(other, 11, 4, false);
-        assert_eq!(cache.get(key, false), None);
+        assert_eq!(cache.get(key, true), Some((10, 4)));
         assert_eq!(cache.get(other, false), Some((11, 4)));
+        cache.insert(key, 21, 8, false);
+        assert_eq!(cache.get(key, false), Some((21, 8)));
+        assert_eq!(cache.get(key, true), None);
+        assert_eq!(cache.get(other, false), Some((11, 4)));
+        assert_eq!(cache.get(other, true), None);
         cache.clear();
         assert_eq!(cache.get(other, false), None);
+        assert_eq!(cache.get(key, false), None);
         cache.epoch = 1;
         cache.insert(key, 12, 4, true);
         cache.epoch = u16::MAX;
@@ -16262,6 +16291,31 @@ mod promoted_stage_cache_tests {
             state.fed_table_srv_cache.insert(key, 13, 4, true);
             reset(&mut state);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
+        }
+    }
+
+    #[test]
+    fn nexus_fed_table_spill_is_bounded_and_never_exposes_a_stale_slot() {
+        use super::FED_TABLE_SRV_SPILL_CAP;
+
+        let mut cache = FedTableSrvCache::default();
+        let n = FED_TABLE_SRV_SPILL_CAP + 1024;
+        for i in 0..n {
+            let key = (7, 0x1004 + (i as u64) * 16, 64);
+            cache.insert(key, (i + 1) as u32, 4, i % 2 == 0);
+        }
+        assert_eq!(cache.spill.len(), FED_TABLE_SRV_SPILL_CAP);
+        for i in 0..n {
+            let key = (7, 0x1004 + (i as u64) * 16, 64);
+            if let Some(hit) = cache.get(key, false) {
+                assert_eq!(hit, ((i + 1) as u32, 4));
+                assert_eq!(cache.get(key, true), (i % 2 == 0).then_some(hit));
+            }
+        }
+        cache.clear();
+        for i in 0..n {
+            let key = (7, 0x1004 + (i as u64) * 16, 64);
+            assert_eq!(cache.get(key, false), None);
         }
     }
 
