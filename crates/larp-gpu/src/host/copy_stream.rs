@@ -1,6 +1,6 @@
 //! Bypass the copy-span planner when uploads are already disjoint.
 
-use super::{CopySpan, FastSet, Reuse, copy_spans};
+use super::{CopySpan, FastMap, Reuse, copy_spans};
 
 pub(super) struct Upload {
     pub(super) to: usize,
@@ -107,24 +107,33 @@ fn small_spans(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<smallvec::
     Some(spans)
 }
 
-/// Taken objects are often unrelated destinations in producer order,
-/// not pointer order. No spans can overlap or coalesce in this case.
-fn distinct_destinations(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+/// Streaming chunks can arrive interleaved across many destinations. Track
+/// each destination end: monotonically increasing disjoint ranges need no sort.
+fn ordered_destinations(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
     thread_local! {
-        static SEEN: std::cell::Cell<FastSet<usize>> = std::cell::Cell::new(FastSet::default());
+        static ENDS: std::cell::Cell<FastMap<usize, u64>> = std::cell::Cell::new(FastMap::default());
     }
-    let mut seen = SEEN.take();
-    let distinct = (0..n).all(|i| {
+    let mut ends = ENDS.take();
+    let ordered = (0..n).all(|i| {
         let c = upload(i);
-        c.len != 0 && c.at.checked_add(c.len).is_some() && seen.insert(c.to)
+        let Some(end) = c.at.checked_add(c.len) else { return false };
+        if c.len == 0 {
+            return false;
+        }
+        let previous = ends.entry(c.to).or_insert(0);
+        if c.at < *previous {
+            return false;
+        }
+        *previous = end;
+        true
     });
-    seen.reuse();
-    SEEN.set(seen);
-    distinct
+    ends.reuse();
+    ENDS.set(ends);
+    ordered
 }
 
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
-    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) || (n > 4 && distinct_destinations(n, &upload)) {
+    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) || (n > 4 && ordered_destinations(n, &upload)) {
         Plan::Direct(n)
     } else if n <= 4 && let Some(spans) = small_spans(n, &upload) {
         Plan::SmallSpans(spans)
@@ -216,6 +225,37 @@ mod tests {
         let overlap = |i| Upload { to: if i == 9 { 256 } else { 256 - i }, ..info(i) };
         assert!(!matches!(prepare(10, overlap), Plan::Direct(_)));
         assert!(matches!(prepare(10, info), Plan::Direct(10)));
+    }
+
+    #[test]
+    fn nexus_many_interleaved_uploads_keep_every_byte_and_detect_overlap() {
+        let info = |i| Upload {
+            to: i % 17, from: 100, at: (i / 17 * 8) as u64,
+            offset: (i * 8) as u64, len: 8, class: 0,
+        };
+        let plan = prepare(153, info);
+        assert!(matches!(plan, Plan::Direct(153)));
+        let capture = |plan: Plan| {
+            let mut bytes = std::collections::BTreeMap::new();
+            plan.emit(info, |i, at, offset, len| {
+                for byte in 0..len {
+                    bytes.insert((info(i).to, at + byte), offset + byte);
+                }
+            });
+            bytes
+        };
+        let expected = copy_spans((0..153).map(|i| {
+            let c = info(i);
+            (c.to, c.at, c.len)
+        }));
+        assert_eq!(capture(plan), capture(Plan::Spans(expected)));
+        let overlap = |i| {
+            let mut c = info(i);
+            if i == 152 { c.at -= 1; }
+            c
+        };
+        assert!(matches!(prepare(153, overlap), Plan::Spans(_)));
+        assert!(matches!(prepare(153, info), Plan::Direct(153)));
     }
 
     #[test]
