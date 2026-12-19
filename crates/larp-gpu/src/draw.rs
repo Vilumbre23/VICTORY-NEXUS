@@ -568,6 +568,50 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+// Inspired by NeoVI dd35ee4. A host heap's table allocation is fixed
+// after its OnceLock is initialized. Only memoize successful lookups within
+// one bind epoch and one command-list recording.
+#[derive(Clone, Copy, Default)]
+struct HeapTableMemo {
+    held: Option<(u64, u64)>,
+    bound: bool,
+}
+
+impl HeapTableMemo {
+    fn rebind(&mut self) {
+        self.bound = false;
+    }
+
+    fn cached(&self, list: u64) -> Option<u64> {
+        self.held.filter(|&(owner, _)| self.bound && owner == list).map(|(_, gpu)| gpu)
+    }
+
+    /// Preserve the old address-based resource hold check on a rebind.
+    fn remember(&mut self, list: u64, gpu: u64) -> bool {
+        self.bound = true;
+        self.held.replace((list, gpu)) != Some((list, gpu))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nexus_heap_table_memo_does_not_cross_a_bind_or_list_reset() {
+    let mut memo = HeapTableMemo::default();
+    assert_eq!(memo.cached(0), None);
+    assert!(memo.remember(1, 900));
+    assert_eq!(memo.cached(1), Some(900));
+    assert_eq!(memo.cached(2), None);
+    memo.rebind();
+    assert_eq!(memo.cached(1), None);
+    assert!(!memo.remember(1, 900));
+    memo.rebind();
+    assert!(memo.remember(1, 901));
+    assert_eq!(memo.cached(1), Some(901));
+    assert!(memo.remember(2, 901));
+    assert_eq!(memo.cached(1), None);
+    assert_eq!(memo.cached(2), Some(901));
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -654,7 +698,7 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    heap_tables: [HeapTableMemo; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -5514,7 +5558,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [HeapTableMemo::default(); 2];
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -5841,6 +5885,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        for table in &mut self.heap_tables { table.rebind(); }
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -7450,6 +7495,10 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let list_id = list.id();
+        if let Some(gpu) = self.heap_tables[1].cached(list_id) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -7458,11 +7507,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
+        if !self.heap_tables[1].remember(list_id, gpu) {
             return Some(gpu);
         }
-        self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -7485,6 +7532,10 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let list_id = list.id();
+        if let Some(gpu) = self.heap_tables[0].cached(list_id) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -7493,11 +7544,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
+        if !self.heap_tables[0].remember(list_id, gpu) {
             return Some(gpu);
         }
-        self.heap_tables[0] = asked;
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
