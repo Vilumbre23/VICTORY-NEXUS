@@ -24,6 +24,7 @@ import math
 import re
 import statistics
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 WINDOW = re.compile(r"([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) ms preparing:.*?\), (\d+) draws/frame; dropped per frame: (\d+) without a host pipeline \((\d+) being made\), (\d+) indirect executions")
@@ -70,14 +71,59 @@ def numeric_fields(line):
     return fields
 
 
+def utc_stamp(line):
+    try:
+        token = line.split(maxsplit=1)[0]
+        return datetime.fromisoformat(token[:-1] + "+00:00") if token.endswith("Z") else None
+    except (ValueError, IndexError):
+        return None
+
+
+def elapsed_s(start, end):
+    if start is not None and end is not None and end >= start:
+        return round((end - start).total_seconds(), 6)
+    return None
+
+
 def summarize(lines, min_draws=1000):
     windows, hitches, low_draw_hitches, pacing = [], [], [], []
+    heap_passes, slow_work, checkpoints = [], [], {}
+    build_at = queued_at = finished_at = None
+    startup_kind = None
+    builds = 0
     pending = None
     pacing_batches, invalid_batches = [], 0
     invariant_samples = 0
     invariant_violations = {}
     for line in lines:
         previous_pacing, pending = pending, None
+        if "VODKA-BUILD-ID:" in line and BUILD.search(line):
+            builds += 1
+            build_at = utc_stamp(line)
+        if "larp_gpu::pipeline::make:" in line:
+            if "creations in earlier runs are queued" in line:
+                queued_at = utc_stamp(line)
+            elif "startup queue drained" in line or "NEXUS recorded pipeline preparation result" in line:
+                startup_kind = "play" if "startup queue drained" in line else "prepare"
+                finished_at = utc_stamp(line)
+                checkpoints["drain"] = numeric_fields(line)
+        if "larp_gpu::pipeline::blobs:" in line and "cache reuse" in line:
+            marker = re.search(r'checkpoint="(startup|offline recorded|render phases|shutdown)"', line)
+            if marker:
+                checkpoints[marker[1]] = numeric_fields(line)
+        if "larp_gpu::draw: NEXUS slow descriptor heap pass" in line:
+            row = numeric_fields(line)
+            cause = re.search(r'\btrigger="?([a-z_]+)', line)
+            row.update(full_pass="full_pass=true" in line, trigger=cause[1] if cause else None)
+            if "detailed=false" in line:
+                for field in ("mirror_ms", "lookup_ms", "lookup_hits", "lookup_asks"):
+                    row.pop(field, None)
+            heap_passes.append(row)
+        if "NEXUS slow frame work" in line or "deferred lists: submission time on the calling thread" in line:
+            row = numeric_fields(line)
+            phase = re.search(r"\bphase=([A-Za-z]+)", line)
+            if "frame" in row:
+                slow_work.append(dict(row, phase=phase[1] if phase else "ThinSubmission"))
         if "larp_gpu::host:" in line:
             p = PACING.search(line)
             if p:
@@ -129,7 +175,34 @@ def summarize(lines, min_draws=1000):
                 invariant_violations[key] = invariant_violations.get(key, 0) + int(value)
     count = sum(b[0] for b in pacing_batches)
     duration_us = sum(b[1] for b in pacing_batches)
+    all_hitches = hitches + low_draw_hitches
+    worst = sorted(hitches, key=lambda h: h["dt_ms"], reverse=True)[:5]
+    for hitch in worst:
+        frame = hitch.get("frame")
+        if frame is None:
+            continue
+        # Coincidence is not causation. Preserve separate observations, never
+        # add work on overlapping threads or infer a phase from a missing log.
+        related = [r for r in slow_work if r.get("start_frame", r["frame"]) <= frame <= r["frame"]]
+        if related:
+            hitch["overlapping_work"] = related[:16]
+        passes = [r for r in heap_passes if r.get("frame") == frame]
+        if passes:
+            hitch["slow_heap_passes"] = passes
     return {
+        "startup": {
+            "kind": startup_kind,
+            "build_to_drain_s": elapsed_s(build_at, finished_at),
+            "queue_to_drain_s": elapsed_s(queued_at, finished_at),
+            "checkpoints": checkpoints,
+        } if builds <= 1 else None,
+        "all_hitches": {
+            "count": len(all_hitches),
+            "max_ms": max((h["dt_ms"] for h in all_hitches), default=None),
+            "pso_wait_reported": sum("pso_wait_ms" in h for h in all_hitches),
+            "positive_pso_wait": sum(h.get("pso_wait_ms", 0) > 0 for h in all_hitches),
+        },
+        "logged_slow_heap_passes": len(heap_passes),
         "present_pacing_unfiltered": {
             "batches": len(pacing_batches),
             "invalid_batches": invalid_batches,
@@ -171,7 +244,7 @@ def summarize(lines, min_draws=1000):
             "median_ms": {k: median([h[k] for h in hitches if k in h]) for k in INGRESS},
             "max_ms": {k: max((h[k] for h in hitches if k in h), default=None) for k in INGRESS},
         },
-        "worst_hitches": sorted(hitches, key=lambda h: h["dt_ms"], reverse=True)[:5],
+        "worst_hitches": worst,
         "sendprep_invariant_records": invariant_samples,
         "reported_sendprep_invariant_violations": invariant_violations,
     }
@@ -197,6 +270,36 @@ def summarize_evidence(stream, min_draws):
 
 
 class RegressionTests(unittest.TestCase):
+    def test_warm_start_timestamps_and_worker_counters(self):
+        log = [
+            "2026-12-18T23:59:57Z vodka: VODKA-BUILD-ID:a1;",
+            "2026-12-18T23:59:58.250Z larp_gpu::pipeline::make: creations in earlier runs are queued",
+            'larp_gpu::pipeline::blobs: startup cache reuse checkpoint="startup" loaded_with_blob=90 made_without=0 blob_read_worker_us=8500000',
+            "2026-12-19T00:00:01Z larp_gpu::pipeline::make: startup queue drained skipped_with_blob=20",
+        ]
+        result = summarize(log)["startup"]
+        self.assertEqual(result["build_to_drain_s"], 4)
+        self.assertEqual(result["queue_to_drain_s"], 2.75)
+        self.assertEqual(result["checkpoints"]["startup"]["made_without"], 0)
+        self.assertEqual(result["checkpoints"]["drain"]["skipped_with_blob"], 20)
+        self.assertIsNone(summarize(log[:-1])["startup"]["queue_to_drain_s"])
+        self.assertIsNone(summarize(log + log)["startup"])
+
+    def test_hitch_observations_keep_overlap_and_unknowns(self):
+        result = summarize([
+            "larp_gpu::draw: NEXUS slow descriptor heap pass frame=42 full_pass=true resolve_ms=547.7",
+            "NEXUS slow frame work phase=Subrender start_frame=41 frame=43 elapsed_us=300000",
+            "NEXUS slow frame work phase=StorageLanding start_frame=44 frame=44 elapsed_us=200000",
+            "larp_gpu::host: hitch: frame interval exceeded threshold frame=42 draws=5515 dt_ms=1189.4 thin_wait_ms=934.6 pso_wait_ms=0",
+            "larp_gpu::host: hitch: frame interval exceeded threshold frame=43 draws=2 dt_ms=250",
+        ], 5000)
+        worst = result["worst_hitches"][0]
+        self.assertEqual(worst["dt_ms"], 1189.4)
+        self.assertEqual([r["phase"] for r in worst["overlapping_work"]], ["Subrender"])
+        self.assertIsNone(worst["slow_heap_passes"][0]["trigger"])
+        self.assertEqual(result["all_hitches"]["pso_wait_reported"], 1)
+        self.assertEqual(result["all_hitches"]["count"], 2)
+
     def test_workload_filter_and_pacing(self):
         prefix = "2026-12-18T12:00:00.000Z INFO larp_gpu::host: "
         timing = "times between presents over 20 frames: shortest 10 ms, median 30, 95th percentile 40, 99th 50, longest 60;"
