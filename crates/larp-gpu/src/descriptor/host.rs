@@ -139,6 +139,28 @@ struct AtomicSlotSet {
     len: u32,
 }
 
+#[cfg(test)]
+mod full_slot_scan_tests {
+    use super::AtomicSlotSet;
+
+    #[test]
+    fn nexus_full_buffer_slot_scan_appends_without_replacing_scratch() {
+        let set = AtomicSlotSet::new(130);
+        for slot in [129, 64, 63, 0, 65, 128] {
+            assert!(set.insert(slot));
+        }
+        assert!(!set.insert(130));
+        assert!(set.remove(65));
+        let mut scratch = Vec::with_capacity(32);
+        scratch.extend([999, 64]);
+        let existing = scratch.as_ptr();
+        set.collect_all_into(&mut scratch);
+        assert_eq!(scratch.as_ptr(), existing);
+        assert_eq!(scratch, [999, 64, 0, 63, 64, 128, 129]);
+        assert_eq!(set.collect_all(), [0, 63, 64, 128, 129]);
+    }
+}
+
 impl AtomicSlotSet {
     fn new(len: u32) -> Self {
         let words = (len as usize).div_ceil(64);
@@ -175,8 +197,14 @@ impl AtomicSlotSet {
         (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
     }
 
+    #[cfg(test)]
     fn collect_all(&self) -> Vec<u32> {
         let mut out = Vec::new();
+        self.collect_all_into(&mut out);
+        out
+    }
+
+    fn collect_all_into(&self, out: &mut Vec<u32>) {
         for (w, word) in self.bits.iter().enumerate() {
             let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
             if bits == 0 {
@@ -189,7 +217,6 @@ impl AtomicSlotSet {
                 out.push(base + b);
             }
         }
-        out
     }
 
     #[cfg(any(feature = "diagnostics", test))]
@@ -1911,9 +1938,9 @@ impl HostHeap {
         self.keep(index, stand_in);
     }
 
-    /// The title slots that hold buffer views.
-    pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.collect_all()
+    /// Append the title slots that hold buffer views to caller-owned scratch.
+    pub(crate) fn buffer_slots_into(&self, slots: &mut Vec<u32>) {
+        self.buffers.collect_all_into(slots);
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot

@@ -118,8 +118,11 @@ def summarize(lines, min_draws=1000):
             cause = re.search(r'\btrigger="?([a-z_]+)', line)
             row.update(full_pass="full_pass=true" in line, trigger=cause[1] if cause else None)
             if "detailed=false" in line:
-                for field in ("mirror_ms", "lookup_ms", "lookup_hits", "lookup_asks"):
+                for field in ("mirror_ms", "lookup_ms"):
                     row.pop(field, None)
+                if "lookup_memo=true" not in line:
+                    for field in ("lookup_hits", "lookup_asks"):
+                        row.pop(field, None)
             heap_passes.append(row)
         if "NEXUS slow frame work" in line or "deferred lists: submission time on the calling thread" in line:
             row = numeric_fields(line)
@@ -330,6 +333,18 @@ class RegressionTests(unittest.TestCase):
         self.assertNotIn("relay", older)
         self.assertIsNone(report["slow_relay_fence_waits"]["longest"][0]["completed"])
         self.assertEqual(summarize([hitch + "1300"])["slow_dxgi_present_returns"]["logged_count"], 0)
+
+    def test_heap_memo_counters_survive_disabled_per_slot_timers(self):
+        p = "larp_gpu::draw: NEXUS slow descriptor heap pass frame=42 full_pass=true "
+        h = "larp_gpu::host: hitch: frame interval exceeded threshold frame=42 draws=6000 dt_ms=100"
+        log = p + "detailed=false lookup_memo=true lookup_asks=80 lookup_hits=60 mirror_ms=0 lookup_ms=0"
+        row = summarize([log, h])["worst_hitches"][0]["slow_heap_passes"][0]
+        self.assertEqual(row["lookup_hits"], 60)
+        self.assertEqual(row["lookup_asks"], 80)
+        self.assertNotIn("mirror_ms", row)
+        self.assertNotIn("lookup_ms", row)
+        legacy = summarize([log.replace(" lookup_memo=true", ""), h])["worst_hitches"][0]["slow_heap_passes"][0]
+        self.assertNotIn("lookup_hits", legacy)
 
     def test_hitch_observations_keep_overlap_and_unknowns(self):
         result = summarize([

@@ -7619,7 +7619,7 @@ impl State {
                 false
             }
             _ => {
-                slots.extend(host.buffer_slots());
+                host.buffer_slots_into(&mut slots);
                 slots.extend(picks.slots.keys().copied());
                 true
             }
@@ -7688,9 +7688,13 @@ impl State {
         let ordered_at = std::time::Instant::now();
         let large = slots.len() >= crate::heappass::MIN_SLOTS;
         let mut memo = large.then(PassCopies::new);
+        // Keep coarse phase timings and memo counters on every large pass.
+        // Per-slot clock reads run under the shared heap lock, so reserve
+        // that finer breakdown for the existing -TraceHitches profile.
+        let detailed = large && crate::frame::trace_us() != 0;
         let mut mirror_time = std::time::Duration::ZERO;
         let mut lookup_time = std::time::Duration::ZERO;
-        let mut retry = Vec::new();
+        let mut retry = std::mem::take(&mut picks.retry_slots);
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -7698,7 +7702,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let mirror_at = large.then(std::time::Instant::now);
+            let mirror_at = detailed.then(std::time::Instant::now);
             let handle = heap.handle(index);
             let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
             if let Some(at) = mirror_at {
@@ -7724,7 +7728,7 @@ impl State {
                         }
                         // The copy the slot shows (`buffer_copy`), not the one
                         // the view's range alone would find.
-                        let lookup_at = large.then(std::time::Instant::now);
+                        let lookup_at = detailed.then(std::time::Instant::now);
                         let answer = crate::descriptor::host::buffer_copy_watched(view, |address, len| {
                             match &mut memo {
                                 Some(cache) => cache.resolve(address, len),
@@ -7795,7 +7799,9 @@ impl State {
             });
         }
         let upload_unavailable = retry.len();
-        if !retry.is_empty() {
+        // Preserve pending retries even above the scratch retention cap.
+        // Drop only empty scratch left by a previous unusually large burst.
+        if !retry.is_empty() || retry.capacity() <= 4_096 {
             picks.retry_slots = retry;
         }
         let (lookup_asks, lookup_hits) = memo.as_ref().map_or((0, 0), |m| (m.asks, m.hits));
@@ -7856,7 +7862,7 @@ impl State {
                 select_ms = selected_at.duration_since(started).as_secs_f64() * 1000.0,
                 resolve_ms = resolved_at.duration_since(selected_at).as_secs_f64() * 1000.0,
                 premake_ms = ordered_at.duration_since(selected_at).as_secs_f64() * 1000.0,
-                detailed = large, lookup_asks, lookup_hits,
+                detailed, lookup_memo = large, lookup_asks, lookup_hits,
                 mirror_ms = mirror_time.as_secs_f64() * 1000.0,
                 lookup_ms = lookup_time.as_secs_f64() * 1000.0,
                 refresh_ms = elapsed.saturating_sub(resolved_at.duration_since(started).as_micros() as u64) as f64 / 1000.0,
