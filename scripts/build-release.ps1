@@ -41,6 +41,8 @@ param(
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
     [switch]$AllowDirty,
+    [ValidateSet('Off','Train','Optimize')][string]$PgoMode = 'Off',
+    [string]$PgoPath,
     [switch]$Help
 )
 
@@ -225,6 +227,24 @@ if ($WithLinux) {
     }
 }
 
+$pgoFlags = $null
+$runtimeFeatures = @()
+if ($PgoMode -ne 'Off') {
+    if (!$SkipInstaller -or $WithLinux -or $SkipBuild -or $AllowDirty -or !$PgoPath) {
+        throw 'PGO requires a clean native portable build, -SkipInstaller, and -PgoPath.'
+    }
+    Import-Module (Join-Path $PSScriptRoot 'nexus-pgo.psm1') -Force
+    Push-Location -LiteralPath $repo
+    try { $null = Get-NexusPgoCompiler } finally { Pop-Location }
+    $profileInput = Get-Item -LiteralPath $PgoPath -Force
+    if (($profileInput.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($profileInput.PSIsContainer -ne ($PgoMode -eq 'Train'))) {
+        throw 'Invalid PGO input type.'
+    }
+    $pgoFlags = Get-NexusPgoFlags $PgoMode $profileInput.FullName
+    if ($PgoMode -eq 'Train') { $runtimeFeatures = @('--features','pgo-flush') }
+} elseif ($PgoPath) { throw 'PgoPath requires PgoMode.' }
+
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
@@ -276,13 +296,13 @@ if ($SkipBuild) {
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = if ($pgoFlags) { $null } else { '-C target-cpu=x86-64-v3' }
+        CARGO_ENCODED_RUSTFLAGS = $pgoFlags
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    } { cargo build --release --locked -p larp --target $targetTriple @runtimeFeatures }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{

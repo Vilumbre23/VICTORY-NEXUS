@@ -2,7 +2,7 @@ name: NEXUS Windows regression
 
 on:
   push:
-    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches, r5-10-hitch-audit, r5-11-submit-reuse, r5-12-storage-queue, r5-13-heap-helpers, r5-14-rt-sizing, r5-15-descriptor-path, r5-16-playtest-gate, r5-18-geometry-tiles, r5-19-heap-pass, r5-20-indirect-outcomes, r5-21-present-ingress, r5-22-hitch-evidence, r5-23-upload-holds, r5-24-texture-barriers]
+    branches: [r4-memory-performance, r5-3-performance-validation, r5-4-thin-overlay, r5-5-urban-ab, r5-5-shader-lab, r5-8-copy-texture, r5-9-thin-hitches, r5-10-hitch-audit, r5-11-submit-reuse, r5-12-storage-queue, r5-13-heap-helpers, r5-14-rt-sizing, r5-15-descriptor-path, r5-16-playtest-gate, r5-18-geometry-tiles, r5-19-heap-pass, r5-20-indirect-outcomes, r5-21-present-ingress, r5-22-hitch-evidence, r5-23-upload-holds, r5-24-texture-barriers, r5-25-pgo-evaluation]
   workflow_dispatch:
 
 permissions:
@@ -102,6 +102,34 @@ jobs:
           cargo test --release --locked -p larp-shader --features host --test key --target x86_64-pc-windows-msvc -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked -p larp-gpu --test v072_cache_compat --target x86_64-pc-windows-msvc -- --skip shipped_replacements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  pgo-smoke:
+    if: github.ref_name == 'r5-25-pgo-evaluation'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify profile collection, merge, reuse and refusal
+        shell: pwsh
+        run: |
+          rustup component add llvm-tools-preview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\tests\nexus-pgo-smoke.ps1
+      - name: Link the instrumented NEXUS runtime without starting a game
+        shell: pwsh
+        run: |
+          Import-Module .\scripts\nexus-pgo.psm1 -Force
+          $profileDir = Join-Path $env:RUNNER_TEMP "app-pgo-training"
+          New-Item -ItemType Directory -Path $profileDir | Out-Null
+          $env:CARGO_ENCODED_RUSTFLAGS = Get-NexusPgoFlags Train $profileDir
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP "app-pgo-build"
+          cargo build --release --locked -p larp --bin vodka --target x86_64-pc-windows-msvc --features pgo-flush
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   runtime:
     runs-on: windows-2025

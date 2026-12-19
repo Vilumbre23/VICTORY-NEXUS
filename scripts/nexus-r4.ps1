@@ -4,6 +4,12 @@
 Build and prepare exact recorded D3D12 pipelines before launching the title.
 No cache deletion, no game installation changes, and no automatic gameplay.
 Use -Action Play only after a successful -Action Prepare for this build.
+.PARAMETER ProfileGuided
+Off (default) keeps the normal runtime. Train prepares a separate instrumented
+runtime; Play a representative clean Story route and exit normally. Optimize
+then freezes the gameplay profiles for an optimized runtime. Prepare and Play
+must use the same mode and revision. Offline preparation writes no training
+samples into the gameplay profile. This does not train in online or VICE mode.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +25,7 @@ param(
     [switch]$TraceHitches,
     [switch]$HeapPassHelpers,
     [ValidateSet(0,4,6)][int]$StorageWorkers = 0,
+    [ValidateSet('Off','Train','Optimize')][string]$ProfileGuided = 'Off',
     [switch]$GateRetry,
     [switch]$ReflexOff,
     [switch]$UltraQuality,
@@ -43,6 +50,7 @@ $ErrorActionPreference = 'Stop'
 # Offline VICE uses the same renderer optimizations as clean story mode.
 # Keep online and explicit baseline profiles isolated.
 $crowd = !$Baseline -and !$Online
+if ($ProfileGuided -ne 'Off' -and ($Online -or $WithVice)) { throw 'PGO training and comparison require clean Story mode.' }
 if ($StorageWorkers -ne 0 -and ($Online -or $WithVice)) {
     throw 'StorageWorkers A/B is available only in clean Story mode.'
 }
@@ -78,7 +86,14 @@ if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Canno
 $gitState = & git -C $repo status --porcelain
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout.' }
 if ($gitState) { throw 'Checkout has local changes.' }
-$runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12))
+$pgo = $null
+if ($ProfileGuided -ne 'Off') {
+    Import-Module (Join-Path $PSScriptRoot 'nexus-pgo.psm1') -Force
+    Push-Location -LiteralPath $repo
+    try { $pgo = Initialize-NexusPgo $root $revision $ProfileGuided $Action } finally { Pop-Location }
+}
+$pgoSuffix = if ($null -ne $pgo) { $pgo.runtime } else { '' }
+$runtime = Join-Path $root ('runtime-r4-' + $revision.Substring(0,12) + $pgoSuffix)
 $exe = Join-Path $runtime 'vodka.exe'
 function Assert-NexusRuntimeBuild([string]$Path, [string]$ExpectedRevision) {
     # Match the release packager's embedded marker without running the exe.
@@ -102,6 +117,7 @@ $profileName = if ($Online) { 'revived-173' } elseif ($WithVice) { 'vice' } else
 if ($OnlineKeyboard) { $profileName += '-keyboard' }
 if ($ReflexOff) { $profileName += '-reflex-off' }
 if ($crowd) { $profileName += '-crowd' }
+$profileName += $pgoSuffix
 $scaleLabel = if ($UltraQuality) { 'dlss-077' } else { 'dlss-2of3' }
 if ($UltraQuality) { $profileName += '-ultra-quality' }
 $ready = Join-Path $root ('cache\nexus-prepared-' + $revision.Substring(0,12) + '-' + $profileName + '.json')
@@ -120,7 +136,7 @@ foreach ($p in @("$root\logs","$root\temp")) {
 $prefixOverrides = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'LARP_*' -or $_.Name -like 'REVIVED_*' })
 $scopedOverrides = @{}
 foreach ($entry in $prefixOverrides) { $scopedOverrides[$entry.Name] = $entry.Value }
-foreach ($name in @('TEMP','TMP','CARGO_TARGET_DIR','CARGO_BUILD_JOBS','RUSTFLAGS','CARGO_PROFILE_RELEASE_LTO','CARGO_PROFILE_RELEASE_CODEGEN_UNITS')) {
+foreach ($name in @('TEMP','TMP','CARGO_TARGET_DIR','CARGO_BUILD_JOBS','RUSTFLAGS','CARGO_PROFILE_RELEASE_LTO','CARGO_PROFILE_RELEASE_CODEGEN_UNITS','LLVM_PROFILE_FILE')) {
     $scopedOverrides[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 # Enable cleanup only once every inherited value has been captured, and
@@ -129,7 +145,9 @@ $savedEnvironment = $scopedOverrides
 foreach ($entry in $prefixOverrides) { Remove-Item -LiteralPath ('Env:' + $entry.Name) }
 $env:TEMP = "$root\temp"
 $env:TMP = "$root\temp"
-$env:CARGO_TARGET_DIR = "$root\build"
+$buildRoot = "$root\build$pgoSuffix"
+$env:CARGO_TARGET_DIR = $buildRoot
+if ($null -ne $pgo -and $pgo.prepEnv) { $env:LLVM_PROFILE_FILE = $pgo.prepEnv }
 $env:CARGO_BUILD_JOBS = '6'
 $dataRoot = "$root\data"
 $env:LARP_DATA_DIR = $dataRoot
@@ -238,6 +256,7 @@ function Fingerprint {
     }
     [ordered]@{
         revision = $revision
+        pgo = if ($null -ne $pgo) { $pgo.hash } else { 'off' }
         exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         history = $history
         blobs = (BlobInventory)
@@ -325,7 +344,9 @@ if ($Action -eq 'Prepare') {
                 $env:CARGO_PROFILE_RELEASE_LTO = $oldLto
                 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $oldUnits
             }
-            & "$repo\scripts\build-release.ps1" -TargetDir "$root\build" -SkipInstaller
+            $profileArgs = @{}
+            if ($null -ne $pgo) { $profileArgs = @{ PgoMode = $pgo.mode; PgoPath = $pgo.path } }
+            & "$repo\scripts\build-release.ps1" -TargetDir $buildRoot -SkipInstaller @profileArgs
             $package = "$repo\dist\vodka-win64"
             $stage = "$runtime.stage-$stamp"
             New-Item -ItemType Directory -Path $stage | Out-Null
@@ -450,6 +471,7 @@ if ($Action -eq 'Prepare') {
         $runLabel += '-heaphelpers'
     }
     $env:LARP_LOG_FILE = "$root\logs\play-R4-$runLabel-$stamp.log"
+    if ($null -ne $pgo -and $pgo.playEnv) { $env:LLVM_PROFILE_FILE = $pgo.playEnv }
     if ($Online) {
         if ((Test-Path -LiteralPath "$runtime\xinput1_4.dll") -or
             (Get-ChildItem "$runtime\mods" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.dll','.asi')) { throw 'Unexpected native loader beside core.' }
@@ -468,7 +490,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | TraceHitches=$TraceHitches"
+    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     # Backups and launcher initialization can consume memory after the first check.
     $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
