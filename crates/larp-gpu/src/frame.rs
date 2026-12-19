@@ -175,9 +175,15 @@ pub fn restore_title_fps(fps: Option<u32>) {
 
 impl FrameClock {
     fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
+        let had_override = self.configured_fps.is_some_and(|fps| fps > 0);
         self.configured_fps = configured;
         let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
             self.live = None;
+            // Returning to Auto with no known title rate must not leave
+            // the previous user cap running until a display commit.
+            if configured.is_none() && had_override {
+                self.configure_interval(SIXTIETH);
+            }
             return;
         };
         let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
@@ -593,6 +599,25 @@ mod tests {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
+    }
+
+    #[test]
+    fn nexus_auto_releases_old_cap_without_waiting_for_display_commit() {
+        let mut clock = FrameClock::default();
+        clock.apply(Some(40), None, 301);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, Duration::from_millis(25));
+        clock.apply(None, None, 302);
+        assert!(clock.live.is_none());
+        let timer = clock.timer.as_ref().unwrap();
+        assert_eq!(timer.interval, SIXTIETH);
+        let start = timer.start;
+        clock.apply(None, None, 303);
+        assert_eq!(clock.timer.as_ref().unwrap().start, start);
+
+        clock.apply(Some(60), None, 304);
+        clock.apply(None, Some(30), 305);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, Duration::from_micros(33_333));
+        assert_eq!(clock.configured_fps, None);
     }
 
     #[test]
