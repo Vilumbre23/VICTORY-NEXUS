@@ -4,6 +4,10 @@
 Build and prepare exact recorded D3D12 pipelines before launching the title.
 No cache deletion, no game installation changes, and no automatic gameplay.
 Use -Action Play only after a successful -Action Prepare for this build.
+.PARAMETER ComposedBorderless
+Offline Play-only diagnostic (including VICE): select the runtime's composed
+borderless mode using the same prepared build and cache. Keep the window
+borderless in the title settings for both passes. Logs get a -composed tag.
 .PARAMETER ProfileGuided
 Off (default) keeps the normal runtime. Train prepares a separate instrumented
 runtime; Play a representative clean Story route and exit normally. Optimize
@@ -23,6 +27,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_ -]{1,32}$')][string]$PlayerName = 'NexusPlayer',
     [switch]$AskServerPassword,
     [switch]$TraceHitches,
+    [switch]$ComposedBorderless,
     [switch]$HeapPassHelpers,
     [ValidateSet(0,4,6)][int]$StorageWorkers = 0,
     [ValidateSet('Off','Train','Optimize')][string]$ProfileGuided = 'Off',
@@ -50,6 +55,9 @@ $ErrorActionPreference = 'Stop'
 # Offline VICE uses the same renderer optimizations as clean story mode.
 # Keep online and explicit baseline profiles isolated.
 $crowd = !$Baseline -and !$Online
+if ($ComposedBorderless -and ($Action -ne 'Play' -or $Online -or $ProfileGuided -ne 'Off')) {
+    throw 'ComposedBorderless is an offline Play-only comparison using the non-PGO runtime.'
+}
 if ($ProfileGuided -ne 'Off' -and ($Online -or $WithVice)) { throw 'PGO training and comparison require clean Story mode.' }
 if ($StorageWorkers -ne 0 -and ($Online -or $WithVice)) {
     throw 'StorageWorkers A/B is available only in clean Story mode.'
@@ -470,6 +478,13 @@ if ($Action -eq 'Prepare') {
         $env:LARP_HEAP_PASS_HELPERS = '1'
         $runLabel += '-heaphelpers'
     }
+    if ($ComposedBorderless) {
+        # Set after inherited LARP_* options were cleared. This only changes
+        # presentation; do not split the readiness marker or pipeline cache.
+        $env:LARP_DISPLAY_MODE = 'borderless'
+        $env:LARP_BORDERLESS_COMPOSED = '1'
+        $runLabel += '-composed'
+    }
     $env:LARP_LOG_FILE = "$root\logs\play-R4-$runLabel-$stamp.log"
     if ($null -ne $pgo -and $pgo.playEnv) { $env:LLVM_PROFILE_FILE = $pgo.playEnv }
     if ($Online) {
@@ -490,7 +505,7 @@ if ($Action -eq 'Prepare') {
     # Detailed per-chunk timelines are an opt-in diagnostic, not the
     # normal FPS baseline. Standard hitch and memory reports remain on.
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
-    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | TraceHitches=$TraceHitches"
+    Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | ComposedBorderless=$ComposedBorderless | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
     # Backups and launcher initialization can consume memory after the first check.
     $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
