@@ -1,3 +1,4 @@
+#include "nexus_ray_query_valid.hlsli"
 // be1e7049f0bd75d0, compute: DeferredGather_Shared (wave64, 64-bit node test; one query site, no candidate body).
 // Its console code is c44697c4f620d86e's (DeferredGather_Mixed) word for word but for the first six words, the
 // program's header; so is its translation: this file is that program's replacement under this name, and
@@ -82,7 +83,7 @@ static uint _primitive1;
 // t min <= t max; a lane whose ray fails it misses.
 bool ray_valid(RayDesc r)
 {
-    return !(isnan(r.TMin) || isnan(r.TMax) || any(isnan(r.Origin)) || any(isnan(r.Direction))) && r.TMin <= r.TMax;
+    return r.TMin >= 0.0f && r.TMin <= r.TMax && nexus_ray_vector_valid(r.Origin, r.Direction);
 }
 
 static uint3 gl_WorkGroupID;

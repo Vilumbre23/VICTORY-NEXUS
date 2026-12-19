@@ -1,3 +1,4 @@
+#include "nexus_ray_query_valid.hlsli"
 // c44697c4f620d86e, compute: DeferredGather_Mixed (wave64, 64-bit node test; one query site, no candidate body).
 // Per pixel of an 8 x 8 tile one ray from the pixel's position, moved 1e-4 along the direction, along a
 // direction decoded from the pixel's octahedral word, t max a constant or a cascade lookup (10000 when
@@ -79,7 +80,7 @@ static uint _primitive1;
 // t min <= t max; a lane whose ray fails it misses.
 bool ray_valid(RayDesc r)
 {
-    return !(isnan(r.TMin) || isnan(r.TMax) || any(isnan(r.Origin)) || any(isnan(r.Direction))) && r.TMin <= r.TMax;
+    return r.TMin >= 0.0f && r.TMin <= r.TMax && nexus_ray_vector_valid(r.Origin, r.Direction);
 }
 
 static uint3 gl_WorkGroupID;

@@ -1,3 +1,4 @@
+#include "nexus_ray_query_valid.hlsli"
 // f76abe011ea678b3, compute: ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning.
 // The screen probes' rays through the scene's ray-tracing structure: one walk per probe ray whose candidate body is the
 // shader-binning record lookup (site 1), then two walks with a facing body (sites 2 and 3).
@@ -957,7 +958,7 @@ void comp_main()
                             float3 rq_origin = float3(asfloat(_1456), asfloat(_1458), asfloat(_1484));
                             float3 rq_direction = float3(asfloat(_1488), asfloat(_1492), asfloat(_1494));
                             float rq_tmax = asfloat(_1460);
-                            if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((0.0f <= rq_tmax) && nexus_ray_vector_valid(rq_origin, rq_direction))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
@@ -1863,7 +1864,7 @@ void comp_main()
                         float3 rq_origin = float3(asfloat(_5011), asfloat(_5015), asfloat(_5029));
                         float3 rq_direction = float3(asfloat(_5009), asfloat(_5013), asfloat(_5019));
                         float rq_tmax = asfloat(_4997);
-                        if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                        if ((0.0f <= rq_tmax) && nexus_ray_vector_valid(rq_origin, rq_direction))
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
@@ -2258,7 +2259,7 @@ void comp_main()
                             float3 rq_origin = float3(asfloat(_7501), asfloat(_7505), asfloat(_7519));
                             float3 rq_direction = float3(asfloat(_7499), asfloat(_7503), asfloat(_7509));
                             float rq_tmax = asfloat(_7487);
-                            if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((0.0f <= rq_tmax) && nexus_ray_vector_valid(rq_origin, rq_direction))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
