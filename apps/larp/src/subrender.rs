@@ -537,17 +537,19 @@ mod tests {
         initial: AtomicU32,
         workers: AtomicU32,
         pops: u32,
+        cap: usize,
     }
 
     impl Credits {
         fn new() -> Self {
-            Self { active: AtomicU32::new(0), initial: AtomicU32::new(0), workers: AtomicU32::new(8), pops: 0 }
+            Self { active: AtomicU32::new(0), initial: AtomicU32::new(0), workers: AtomicU32::new(8), pops: 0, cap: 0 }
         }
 
         fn start_wave(&mut self, mode: LptMode, cap_hoist: usize, workers: u32, tracking: bool) -> usize {
             let (room, _) = begin_wave_credits(&self.active, &self.initial, &self.workers, self.pops, workers, tracking);
             self.pops = 0;
-            let hoisted = initial_hoist_limit(mode, cap_hoist, room);
+            self.cap = if tracking { configured_hoist_cap(mode, cap_hoist) } else { 0 };
+            let hoisted = capped_hoist_room(room, self.cap, self.active());
             grant_initial_credits(&self.active, &self.initial, hoisted as u32, tracking);
             hoisted
         }
@@ -557,7 +559,11 @@ mod tests {
                 self.pops,
                 self.initial.load(Ordering::Relaxed),
                 self.workers.load(Ordering::Relaxed),
-                self.active.load(Ordering::Acquire),
+                capped_hoist_room(
+                    hoist_room(self.workers.load(Ordering::Relaxed), self.active()),
+                    self.cap,
+                    self.active(),
+                ),
                 count,
             );
             self.pops += 1;
@@ -664,8 +670,9 @@ mod tests {
         }
         assert_eq!(wave_workers(3, 8), 3);
         assert_eq!(wave_workers(12, 6), 6);
-        assert_eq!(initial_hoist_limit(LptMode::Off, 128, 6), 0);
-        assert_eq!(initial_hoist_limit(LptMode::All, 128, 6), 6);
+        assert_eq!(configured_hoist_cap(LptMode::Off, 128), 0);
+        assert_eq!(configured_hoist_cap(LptMode::TopN(6), 5), 5);
+        assert_eq!(capped_hoist_room(6, configured_hoist_cap(LptMode::All, 128), 0), 6);
 
         // Release and wave boundary never underflow.
         let d = Credits::new();
@@ -675,6 +682,40 @@ mod tests {
         d.finish_hoisted();
         d.finish_hoisted();
         assert_eq!(d.active(), 0);
+    }
+
+    #[test]
+    fn nexus_shared_hoist_cap_preserves_credits_across_overlapping_waves() {
+        let mut c = Credits::new();
+        assert_eq!(c.start_wave(LptMode::Dynamic, 5, 8, true), 5);
+        for _ in 0..3 { assert_eq!(c.pop(40), PopCredit::InheritInitial); }
+        // Two tasks are still queued, three actively executing. Neither bucket
+        // grants a fresh credit until one of the executing jobs completes.
+        assert_eq!(c.start_wave(LptMode::Dynamic, 5, 8, true), 0);
+        assert_eq!(c.initial.load(Ordering::Relaxed), 2);
+        assert_eq!(c.pop(38), PopCredit::InheritInitial);
+        assert_eq!(c.pop(37), PopCredit::InheritInitial);
+        while c.pops < 8 { assert_eq!(c.pop(30), PopCredit::Fifo); }
+        assert_eq!(c.pop(22), PopCredit::Fifo);
+        assert_eq!(c.active(), 5);
+        c.finish_hoisted();
+        assert_eq!(c.pop(21), PopCredit::MayHoist);
+        assert_eq!(c.pop(20), PopCredit::Fifo);
+        assert_eq!(c.active(), 5);
+    }
+
+    #[test]
+    fn nexus_lower_hoist_cap_never_drops_preordered_tasks() {
+        let mut c = Credits::new();
+        assert_eq!(c.start_wave(LptMode::Dynamic, 6, 8, true), 6);
+        assert_eq!(c.start_wave(LptMode::TopN(4), 5, 8, true), 0);
+        for _ in 0..6 { assert_eq!(c.pop(40), PopCredit::InheritInitial); }
+        while c.pops < 8 { assert_eq!(c.pop(30), PopCredit::Fifo); }
+        assert_eq!(c.pop(20), PopCredit::Fifo);
+        for _ in 0..3 { c.finish_hoisted(); }
+        assert_eq!(c.pop(18), PopCredit::MayHoist);
+        assert_eq!(c.pop(17), PopCredit::Fifo);
+        assert_eq!(c.active(), 4);
     }
 
     #[test]
@@ -1992,12 +2033,18 @@ fn begin_wave_credits(
     (hoist_room(workers, active.load(Ordering::Acquire)), carried as usize)
 }
 
-fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
+fn configured_hoist_cap(mode: LptMode, cap_hoist: usize) -> usize {
     match mode {
         LptMode::Off => 0,
-        LptMode::TopN(n) => n.min(room),
-        LptMode::Dynamic | LptMode::All => cap_hoist.min(room),
+        LptMode::TopN(n) => n.min(cap_hoist),
+        LptMode::Dynamic | LptMode::All => cap_hoist,
     }
+}
+
+/// The configured wave cap and the FIFO worker reserve are independent.
+/// Preordered and executing hoists both count until their real completion.
+fn capped_hoist_room(worker_room: usize, configured_cap: usize, active: u32) -> usize {
+    worker_room.min(configured_cap.saturating_sub(active as usize))
 }
 
 fn grant_initial_credits(active: &AtomicU32, initial: &AtomicU32, hoisted: u32, credit_tracking: bool) {
@@ -2024,10 +2071,10 @@ enum PopCredit {
     MayHoist,
 }
 
-fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usize) -> PopCredit {
+fn pop_credit(pop_idx: u32, initial: u32, workers: u32, room: usize, count: usize) -> PopCredit {
     if pop_idx < initial {
         PopCredit::InheritInitial
-    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, active) == 0 {
+    } else if count <= 1 || count > 120 || pop_idx < workers || room == 0 {
         PopCredit::Fifo
     } else {
         PopCredit::MayHoist
@@ -2396,7 +2443,11 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
-                let limit = initial_hoist_limit(mode, cap_hoist, room);
+                let limit = capped_hoist_room(
+                    room,
+                    configured_hoist_cap(mode, cap_hoist),
+                    ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
+                );
                 // Without hoist credit or lighting ordering, the existing FIFO is final.
                 if count != 0 && (limit != 0 || order.is_some()) {
                     let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
@@ -2582,13 +2633,12 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
-        match pop_credit(
-            pop_idx,
-            INITIAL_HOISTS.load(Ordering::Relaxed),
-            WAVE_WORKERS.load(Ordering::Relaxed),
-            ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
-            count,
-        ) {
+        let workers = WAVE_WORKERS.load(Ordering::Relaxed);
+        let active = ACTIVE_DYN_HOISTED.load(Ordering::Acquire);
+        let (allow_dep, cap_hoist, _) = hoist_dep_cfg();
+        let mode = lpt_mode();
+        let room = capped_hoist_room(hoist_room(workers, active), configured_hoist_cap(mode, cap_hoist), active);
+        match pop_credit(pop_idx, INITIAL_HOISTS.load(Ordering::Relaxed), workers, room, count) {
             PopCredit::InheritInitial => {
                 TLS_DYN_HOISTED.with(|c| c.set(true));
                 return res;
@@ -2599,8 +2649,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         const DYN_HEAVY_US: u32 = 3_000;
-        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-        let (allow_dep, _, _) = hoist_dep_cfg();
+        let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
         let head_phase = (head_ptr as *const usize).read();
         let revision = WEIGHT_REVISION.load(Ordering::Acquire);
         // The head runs next either way: its real readiness decides whether
