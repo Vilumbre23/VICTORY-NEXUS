@@ -522,6 +522,49 @@ fn nexus_present_retries_naturally_before_forcing_any_remaining_waits() {
     }
 }
 
+/// Memory waits before a run contribute the latest fence on each host
+/// queue. Collect them without walking past the same held entries per wait.
+#[derive(Default)]
+struct HeldDependencies([u64; 2]);
+
+impl HeldDependencies {
+    fn add(&mut self, after: [u64; 2]) {
+        self.0 = std::array::from_fn(|q| self.0[q].max(after[q]));
+    }
+
+    fn apply(&mut self, run: &mut [u64; 2]) {
+        let after = std::mem::take(&mut self.0);
+        *run = std::array::from_fn(|q| run[q].max(after[q]));
+    }
+
+    fn pending(&self) -> bool {
+        self.0 != [0; 2]
+    }
+}
+
+#[test]
+fn nexus_held_dependencies_survive_a_blocked_pass_without_leaking_to_the_next_run() {
+    let mut dependencies = HeldDependencies::default();
+    dependencies.add([2, 12]);
+    dependencies.add([5, 4]);
+
+    // The next value is still blocked: persist the accumulated dependency
+    // on its run before dropping the held queue lock.
+    let mut first = [8, 3];
+    assert!(dependencies.pending());
+    dependencies.apply(&mut first);
+    assert_eq!(first, [8, 12]);
+    assert!(!dependencies.pending());
+
+    dependencies.add([11, 0]);
+    dependencies.apply(&mut first);
+    assert_eq!(first, [11, 12]);
+
+    let mut second = [0, 6];
+    dependencies.apply(&mut second);
+    assert_eq!(second, [0, 6]);
+}
+
 /// Reach a fixed point over the waiting queues with RELEASING held.
 fn drain_held_pass(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
@@ -537,6 +580,7 @@ fn drain_held_pass(all: bool) {
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            let mut dependencies = HeldDependencies::default();
             loop {
                 let met = match held.front() {
                     None => break,
@@ -571,12 +615,8 @@ fn drain_held_pass(all: bool) {
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
+                        if let Some(after) = met {
+                            dependencies.add(after);
                         }
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -591,7 +631,8 @@ fn drain_held_pass(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, mut after) => {
+                        dependencies.apply(&mut after);
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -665,6 +706,14 @@ fn drain_held_pass(all: bool) {
                     }
                 }
                 moved = true;
+            }
+            // If a later wait blocked this pass, put the dependencies on
+            // its next run before releasing the lock. At most one scan per
+            // blocked queue pass; in the common draining path, none.
+            if dependencies.pending()
+                && let Some(Held::Run(_, _, after)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+            {
+                dependencies.apply(after);
             }
             if held.is_empty() {
                 let mut waiting = lock(&WAITING);
@@ -1161,10 +1210,12 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let arrived = crate::host::measure_present_ingress().then(std::time::Instant::now);
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    let ahead_done = arrived.map(|_| std::time::Instant::now());
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1215,6 +1266,7 @@ extern "system" fn present(
         }
     }
     release_held(true, Releaser::Present);
+    let queue_done = arrived.map(|_| std::time::Instant::now());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
@@ -1283,7 +1335,10 @@ extern "system" fn present(
                 })
                 .collect();
             let reflex = crate::reflex::present_begin();
-            let shown = host.present(&texture, &over, frame);
+            let ingress = arrived.zip(ahead_done).zip(queue_done).map(|((arrived, ahead_done), queue_done)| {
+                crate::host::PresentIngress { arrived, ahead_done, queue_done }
+            });
+            let shown = host.present(&texture, &over, frame, ingress);
             crate::reflex::present_end(reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);

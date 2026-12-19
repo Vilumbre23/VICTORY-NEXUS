@@ -17715,6 +17715,45 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+/// Stamps from the title's present call, before the host present path.
+#[derive(Clone, Copy)]
+pub(crate) struct PresentIngress {
+    pub(crate) arrived: std::time::Instant,
+    pub(crate) ahead_done: std::time::Instant,
+    pub(crate) queue_done: std::time::Instant,
+}
+
+pub(crate) fn measure_present_ingress() -> bool {
+    hitch_threshold_us() != 0
+}
+
+impl PresentIngress {
+    /// Disjoint intervals on the presenting thread. If a newer call
+    /// overlapped the previous sample, do not invent a negative idle time.
+    fn split_ms(self, previous: std::time::Instant, host: std::time::Instant) -> Option<[f64; 4]> {
+        let ms = |a: std::time::Instant, b: std::time::Instant| {
+            b.checked_duration_since(a).map(|d| d.as_secs_f64() * 1e3)
+        };
+        Some([
+            ms(previous, self.arrived)?,
+            ms(self.arrived, self.ahead_done)?,
+            ms(self.ahead_done, self.queue_done)?,
+            ms(self.queue_done, host)?,
+        ])
+    }
+}
+
+#[test]
+fn nexus_present_ingress_distinguishes_before_call_from_queue_drain() {
+    use std::time::{Duration, Instant};
+    let anchor = Instant::now();
+    let at = |ms| anchor + Duration::from_millis(ms);
+    let trace = PresentIngress { arrived: at(870), ahead_done: at(900), queue_done: at(910) };
+    assert_eq!(trace.split_ms(at(0), at(915)), Some([870.0, 30.0, 10.0, 5.0]));
+    assert_eq!(trace.split_ms(at(871), at(915)), None);
+    assert_eq!(trace.split_ms(at(0), at(909)), None);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -17791,7 +17830,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, ingress: Option<(PresentIngress, std::time::Instant)>, frame: u64) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
@@ -17848,6 +17887,20 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some((stamps, host)) = ingress
+                    && let Some([before_title, title_setup_and_ahead, held_queues, before_host]) =
+                        stamps.split_ms(before, host)
+                {
+                    tracing::warn!(
+                        frame,
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        before_title_ms = format_args!("{before_title:.1}"),
+                        title_setup_and_ahead_ms = format_args!("{title_setup_and_ahead:.1}"),
+                        held_queues_ms = format_args!("{held_queues:.1}"),
+                        before_host_ms = format_args!("{before_host:.1}"),
+                        "NEXUS present ingress: interval split before host present"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
@@ -18258,10 +18311,12 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        ingress: Option<PresentIngress>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let timing = hitch_threshold_us() != 0;
         let path_start = timing.then(std::time::Instant::now);
+        let ingress = ingress.zip(path_start);
         // Measure work performed by this call before the frame sample, not
         // the entire inter-present interval. Nested phases are not additive.
         let note_phase = |slot, start: Option<std::time::Instant>| {
@@ -18403,7 +18458,7 @@ impl Host {
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             note_phase(HITCH_PRESENT_PATH, path_start);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, ingress, frame);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -18582,7 +18637,7 @@ impl Host {
                 }
             }
             note_phase(HITCH_PRESENT_PATH, path_start);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, ingress, frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
