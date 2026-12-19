@@ -4060,6 +4060,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    let _trace = larp_gpu::frame::WorkPhase::Subrender.start();
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;

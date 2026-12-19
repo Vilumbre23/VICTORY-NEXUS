@@ -920,7 +920,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             current = priority;
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = {
+            let _trace = larp_gpu::frame::WorkPhase::StorageReadDecode.start();
+            execute(&job.request, job.into.as_ref())
+        };
         // Only the shared-core starvation escape ends here. On larger hosts
         // both leading primaries keep their boost through staging and landing.
         if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
@@ -942,6 +945,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
+            let _trace = larp_gpu::frame::WorkPhase::StorageLanding.start();
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
@@ -1571,6 +1575,8 @@ fn queue(this: QueueRef, command: Command) {
 
 impl Scheduler {
     fn enqueue(&self, id: u64, pending: &Mutex<Batch>, command: Command) {
+        // Declare before either guard so a slow enqueue logs outside both locks.
+        let _trace = larp_gpu::frame::WorkPhase::StorageEnqueue.start();
         {
             let mut batch = pending.lock().unwrap_or_else(|e| e.into_inner());
             if !batch.closed && batch.commands.len() < batch.limit {

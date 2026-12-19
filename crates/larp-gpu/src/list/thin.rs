@@ -1321,14 +1321,7 @@ fn wait_after_donation<'a, T>(
 /// Optional per-submission wall times. Worker activity can overlap every
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
-    static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-    })
+    crate::frame::trace_us()
 }
 
 
@@ -1998,6 +1991,7 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
+    let _trace = crate::frame::WorkPhase::ThinExternal.start();
     let started = std::time::Instant::now();
     let recording = {
         let mut front = locked_front(this);
@@ -2157,6 +2151,7 @@ fn claim_ranked(
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
+    let start_frame = (threshold != 0).then(crate::frame::current);
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -2322,6 +2317,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
+            start_frame, frame = crate::frame::current(),
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),

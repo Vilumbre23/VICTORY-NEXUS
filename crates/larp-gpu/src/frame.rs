@@ -18,6 +18,66 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 pub mod mip_limits;
 
+/// The same opt-in threshold for Thin, streaming and Subrender. Wall
+/// intervals on different threads may overlap; never sum these into dt.
+pub(crate) fn trace_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| std::env::var("LARP_THIN_TRACE_MS").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WorkPhase {
+    StorageEnqueue,
+    StorageReadDecode,
+    StorageLanding,
+    Subrender,
+    ThinExternal,
+}
+
+#[must_use]
+pub struct WorkTimer {
+    phase: WorkPhase,
+    frame: u64,
+    started: Instant,
+    threshold: u64,
+}
+
+impl WorkPhase {
+    #[inline]
+    pub fn start(self) -> Option<WorkTimer> {
+        let threshold = trace_us();
+        (threshold != 0).then(|| WorkTimer {
+            phase: self, frame: current(), started: Instant::now(), threshold,
+        })
+    }
+}
+
+fn admit_slow_sample(us: u64, threshold: u64, budget: &AtomicU64) -> bool {
+    threshold != 0 && us >= threshold && budget.fetch_add(1, Ordering::Relaxed) < 32
+}
+
+impl Drop for WorkTimer {
+    fn drop(&mut self) {
+        static SAMPLES: [AtomicU64; WorkPhase::ThinExternal as usize + 1] = [const { AtomicU64::new(0) }; _];
+        let elapsed_us = self.started.elapsed().as_micros() as u64;
+        if admit_slow_sample(elapsed_us, self.threshold, &SAMPLES[self.phase as usize]) {
+            tracing::info!(phase = ?self.phase, start_frame = self.frame, frame = current(),
+                elapsed_us, "NEXUS slow frame work");
+        }
+    }
+}
+
+#[test]
+fn nexus_phase_sampling_spends_only_the_slow_phase_budget() {
+    let counter = AtomicU64::new(0);
+    assert!(!admit_slow_sample(100000, 0, &counter));
+    assert!(!admit_slow_sample(39999, 40000, &counter));
+    for i in 0..50 {
+        assert_eq!(admit_slow_sample(40000, 40000, &counter), i < 32);
+    }
+}
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
