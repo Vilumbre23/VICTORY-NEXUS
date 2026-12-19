@@ -5620,8 +5620,12 @@ impl State {
     }
 
     fn masked_out_with(&mut self, p: &HostPipeline) -> bool {
+        self.masked_out_in_stages(p, 1)
+    }
+
+    fn masked_out_in_stages(&mut self, p: &HostPipeline, stages: usize) -> bool {
         let out = skip_masked_draw(self.quad_class(p), || {
-            p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
+            p.stages.iter().take(stages).any(|s| s.translated().stores || s.translated().stores_images)
         });
         #[cfg(feature = "diagnostics")]
         if out {
@@ -12209,19 +12213,58 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndirectOutcome {
+    Recorded,
+    MaskedOut,
+    Rejected,
+}
+
+impl IndirectOutcome {
+    pub(crate) fn query_draw(self, compute: bool) -> Option<bool> {
+        if compute {
+            return None;
+        }
+        match self {
+            Self::Recorded => Some(true),
+            Self::Rejected => Some(false),
+            Self::MaskedOut => None,
+        }
+    }
+
+    pub(crate) fn dropped(self) -> bool {
+        self == Self::Rejected
+    }
+}
+
+#[test]
+fn nexus_indirect_masked_draw_is_not_reported_as_recorded_or_rejected() {
+    use IndirectOutcome::{MaskedOut, Recorded, Rejected};
+    assert_eq!(MaskedOut.query_draw(false), None);
+    assert_eq!(Recorded.query_draw(false), Some(true));
+    assert_eq!(Rejected.query_draw(false), Some(false));
+    for outcome in [MaskedOut, Recorded, Rejected] {
+        assert_eq!(outcome.query_draw(true), None);
+    }
+    assert!(!MaskedOut.dropped());
+    assert!(!Recorded.dropped());
+    assert!(Rejected.dropped());
+}
+
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart in the validated title range, and an
     /// optional count. The GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. A masked command is neither recorded nor rejected.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
-    ) -> bool {
+    ) -> IndirectOutcome {
+        use IndirectOutcome::{MaskedOut, Recorded, Rejected};
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -12263,24 +12306,33 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             why("pipeline explicitly skipped");
-            return false;
+            return Rejected;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
             why("pipeline is a builder");
-            return false;
+            return Rejected;
         }
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return true;
+        // A warm, fully masked draw need not ask for the pipeline. An
+        // unseen pipeline can become ready below, so resolve its mask too.
+        let check_mask = kind != DISPATCH && self.quad_mask.is_some();
+        let peeked = if check_mask {
+            crate::pipeline::peek_host_pipeline(self.pipeline as This)
+        } else {
+            None
+        };
+        if let Some(p) = peeked
+            && self.masked_out_in_stages(p, p.stages.len())
+        {
+            return MaskedOut;
         }
-        let Some(p) = crate::pipeline::indirect_host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::indirect_host_pipeline(self.pipeline as This, kind) else {
             why("no ready host pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
-            return false;
+            return Rejected;
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -12316,19 +12368,25 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Rejected;
+        }
+        if check_mask
+            && peeked.is_none_or(|seen| !std::ptr::eq(seen, p))
+            && self.masked_out_in_stages(p, p.stages.len())
+        {
+            return MaskedOut;
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
-            return false;
+            return Rejected;
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
                     setup_failed("count outside title buffers");
-                    return false;
+                    return Rejected;
                 }
             },
             None => None,
@@ -12343,7 +12401,7 @@ impl State {
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
-            return false;
+            return Rejected;
         }
         // The resolved alias may have a different width from the title
         // resource. Check the actual host argument and count buffers
@@ -12352,7 +12410,7 @@ impl State {
             || counter.as_ref().is_some_and(|(s, at)| !indirect_span_fits(s.offset(*at), 4, s.host_shape().0))
         {
             setup_failed("resolved host argument or count range outside buffer");
-            return false;
+            return Rejected;
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -12443,7 +12501,7 @@ impl State {
             };
             let Some((clamped, at, exec_kind, exec_stride)) = resolved else {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return Rejected;
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -12467,14 +12525,14 @@ impl State {
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             setup_failed("no host signature");
-            return false;
+            return Rejected;
         }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
             let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
                 setup_failed("no host signature");
-                return false;
+                return Rejected;
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
@@ -12496,7 +12554,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Bind);
             }
             why("prepare failed");
-            return false;
+            return Rejected;
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
@@ -12570,7 +12628,7 @@ impl State {
         } else {
             inc_drawn();
         }
-        true
+        Recorded
     }
 }
 

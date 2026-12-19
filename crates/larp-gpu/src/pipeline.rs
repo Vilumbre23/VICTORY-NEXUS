@@ -994,11 +994,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 /// Indirect geometry gets a shared, bounded grace period for an already
 /// requested asynchronous PSO. Do not run it with a substituted pipeline.
-pub(crate) fn indirect_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn indirect_host_pipeline<'a>(this: This, kind: u32) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    let p = &pipeline(this).host;
+    let title = pipeline(this);
+    let p = &title.host;
     let made = make::ready_indirect(p);
     if made.is_none() {
         // Distinguish pending from a terminal shader/PSO refusal in Release.
@@ -1007,7 +1008,13 @@ pub(crate) fn indirect_host_pipeline<'a>(this: This) -> Option<&'a host::HostPip
         let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() < 64 && seen.insert(p.key().to_owned()) {
             drop(seen);
-            tracing::warn!(key = %p.key(), reason = make::indirect_missing_reason(p), "NEXUS indirect pipeline unavailable");
+            tracing::warn!(
+                key = %p.key(), kind, frame = crate::frame::current(),
+                reason = make::indirect_missing_reason(p),
+                job = p.pending_state().unwrap_or("none"),
+                stages = ?title.shaders.iter().map(|s| (s.stage, s.hash.as_str())).collect::<Vec<_>>(),
+                "NEXUS indirect pipeline unavailable"
+            );
             #[cfg(feature = "diagnostics")]
             tracing::debug!(key = %p.key(), detail = ?make::missing(p), "NEXUS indirect pipeline diagnostic");
         }

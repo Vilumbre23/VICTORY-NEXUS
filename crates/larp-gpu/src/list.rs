@@ -2825,7 +2825,8 @@ fn execute_indirect_with(
     };
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
-    let mut ran = false;
+    use crate::draw::IndirectOutcome;
+    let mut outcome = IndirectOutcome::Rejected;
     let mut rejection = "unsupported signature";
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
@@ -2853,14 +2854,14 @@ fn execute_indirect_with(
             ));
         }
         let mut step = |list: &crate::host::HostList, s: &mut crate::draw::State| {
-            ran = records.take().is_some_and(|r| s.execute_indirect(list, spec, r));
-            if kind != DISPATCH {
+            outcome = records.take().map_or(IndirectOutcome::Rejected, |r| s.execute_indirect(list, spec, r));
+            if let Some(ran) = outcome.query_draw(kind == DISPATCH) {
                 s.queried(list, ran);
             }
         };
         run_state(&mut step);
     }
-    if ran {
+    if !outcome.dropped() {
         return;
     }
     #[cfg(feature = "diagnostics")]

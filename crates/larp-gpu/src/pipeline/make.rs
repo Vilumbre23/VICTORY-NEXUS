@@ -513,7 +513,7 @@ impl Pending {
 
     // A retained pipeline stays in MAKING after publication. A failed
     // compile also published a terminal result (hodenbaer #1201).
-    fn pending_state(&self) -> Option<&'static str> {
+    pub(super) fn pending_state(&self) -> Option<&'static str> {
         match self.queue_state.load(Ordering::Relaxed) {
             QUEUED => Some("queued"),
             REQUESTED => Some("requested"),
