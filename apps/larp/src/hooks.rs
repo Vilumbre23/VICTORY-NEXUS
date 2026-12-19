@@ -281,7 +281,10 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         // SAFETY: the installed detour saved the original with this ABI.
         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
         let trace = long_fence_trace_enabled().then(std::time::Instant::now);
-        original(obj, expected, desc, mode);
+        {
+            let _wait_note = larp_gpu::fence::note_title_wait();
+            original(obj, expected, desc, mode);
+        }
         report_long_fence_wait(trace, "original", mode);
     };
     if obj.is_null() || desc.is_null() {
@@ -327,6 +330,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     #[cfg(feature = "diagnostics")]
     let finish_wait = larp_gpu::fence::waits::start_title();
     let trace = long_fence_trace_enabled().then(std::time::Instant::now);
+    let _wait_note = larp_gpu::fence::note_title_wait();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {

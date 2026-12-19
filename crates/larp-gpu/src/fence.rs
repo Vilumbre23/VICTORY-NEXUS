@@ -12,6 +12,12 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(feature = "diagnostics")]
 pub mod waits;
 
+/// Marks an active title-fence call for the existing stall watcher.
+/// Holding this guard does not change the wait or its timeout.
+pub fn note_title_wait() -> impl Drop {
+    crate::stall::doing(crate::stall::Doing::TitleFence, 0)
+}
+
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
         0x0a753dcf,

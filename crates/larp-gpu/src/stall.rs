@@ -7,7 +7,7 @@
 //! block (a lock found held, a condition waited on), so it costs nothing
 //! on the paths that do not wait.
 //!
-//! A thread of ours ([`start`]) looks at the frame count once a second.
+//! A thread of ours ([`start`]) looks at the frame count every 100 ms.
 //! When no frame has begun for `LARP_STALL_S` seconds (20 by default; 0
 //! turns it off) it says, once per stall, every slot that is not idle: the
 //! thread (its id and name), what it waits for, where, and for how long;
@@ -52,11 +52,13 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// The title's native fence wait or its original fallback.
+    TitleFence,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -69,6 +71,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::TitleFence,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -177,6 +180,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::TitleFence => at!("wait: title fence"),
     })
 }
 
@@ -247,6 +251,77 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+// Bound logging even if menus or background windows stop producing frames.
+struct BriefGap {
+    logged: bool,
+    remaining: u8,
+}
+
+impl BriefGap {
+    const fn new() -> Self {
+        Self { logged: false, remaining: 8 }
+    }
+
+    fn resumed(&mut self) {
+        self.logged = false;
+    }
+
+    fn should_report(&mut self, active: bool, elapsed_ms: u64) -> bool {
+        if !active || self.logged || self.remaining == 0 || elapsed_ms < 750 {
+            return false;
+        }
+        self.logged = true;
+        self.remaining -= 1;
+        true
+    }
+}
+
+/// A nonblocking sample, not an attribution. A wait can end or change
+/// while its owner is being sampled. Never suspend threads or dump stacks
+/// for a short gap, and do not include addresses or create another file.
+fn brief_snapshot(frame: u64, gap_ms: u64) {
+    let now = COARSE.load(Relaxed);
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut count = 0;
+    let (mut thread, mut oldest, mut kind) = (0, 0, Doing::Nothing);
+    for slot in &SLOT[..taken] {
+        let what = Doing::from(slot.what.load(Relaxed));
+        if matches!(what, Doing::Nothing | Doing::Idle) {
+            continue;
+        }
+        let age = now.saturating_sub(slot.since.load(Relaxed));
+        if age < 100 || slot.what.load(Relaxed) != what as u32 {
+            continue;
+        }
+        count += 1;
+        if age > oldest {
+            oldest = age;
+            kind = what;
+            thread = slot.thread.load(Relaxed);
+        }
+    }
+    tracing::warn!(
+        frame, gap_ms, noted_waits = count, oldest_wait_ms = oldest, oldest_thread = thread,
+        oldest_kind = ?kind,
+        "NEXUS automatic freeze sample: no new frame; noted waits are not necessarily the cause"
+    );
+}
+
+#[test]
+fn nexus_freeze_snapshot_is_bounded_and_rearms_only_on_new_frame() {
+    let mut gap = BriefGap::new();
+    assert!(!gap.should_report(false, 2000));
+    assert!(!gap.should_report(true, 749));
+    assert!(gap.should_report(true, 750));
+    assert!(!gap.should_report(true, 2481));
+    for _ in 0..7 {
+        gap.resumed();
+        assert!(gap.should_report(true, 1000));
+    }
+    gap.resumed();
+    assert!(!gap.should_report(true, 1000));
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -263,6 +338,7 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut brief = BriefGap::new();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -272,9 +348,14 @@ pub(crate) fn start() {
                 ticks::report(&mut last_tick_report, now);
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    brief.resumed();
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                let elapsed = since.elapsed();
+                if brief.should_report(frame != 0 && !crate::pipeline::startup_active(), elapsed.as_millis() as u64) {
+                    brief_snapshot(frame, elapsed.as_millis() as u64);
+                }
+                let s = elapsed.as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
