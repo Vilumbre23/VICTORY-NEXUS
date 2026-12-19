@@ -50,6 +50,27 @@ param(
     [switch]$Baseline
 )
 $ErrorActionPreference = 'Stop'
+function Wait-NexusLaunchRam {
+    param(
+        [int]$MinimumMB,
+        [ValidateRange(0, 8)][int]$Retries = 6,
+        [scriptblock]$ReadFreeMB = { [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024) },
+        [scriptblock]$Delay = { Start-Sleep -Seconds 1 }
+    )
+    $first = $null
+    for ($attempt = 0; $attempt -le $Retries; $attempt++) {
+        $available = & $ReadFreeMB
+        if ($null -eq $first) { $first = $available }
+        if ($available -ge $MinimumMB) {
+            if ($attempt -gt 0) {
+                Write-Host "RAM recovered after backup: $available MB free (required $MinimumMB MB)."
+            }
+            return
+        }
+        if ($attempt -lt $Retries) { & $Delay }
+    }
+    throw "Not enough free RAM after backup: $available MB free, required $MinimumMB MB (initially $first MB). Game remains closed; close other apps and retry Play."
+}
 # Clean story profile for the 14700 / RTX 3060. Preserve explicit
 # overrides and leave online and modded sessions on their existing policy.
 # Offline VICE uses the same renderer optimizations as clean story mode.
@@ -507,9 +528,9 @@ if ($Action -eq 'Prepare') {
     if ($TraceHitches) { $env:LARP_THIN_TRACE_MS = '40' }
     Write-Host "R5 profile: $profileName | DLSS scale=$env:LARP_UPSCALER_SCALE | Reflex=$env:LARP_REFLEX | FG=OFF | DeferredLists=$DeferredLists | Thin=$ThinWorkers/$ThinPriority/$ThinCores | RenderWorkers=$RenderWorkers | PSOWorkers=$PipelineWorkers/$env:LARP_IN_WORLD_PIPELINE_WORKERS | FPSCap=$FrameRate | LightingSplits=$LightingSplits | PrewarmDLSS=$(!$NoPrewarmDlss) | DirectStorageWorkers=$(if ($StorageWorkers -eq 0) { 'auto' } else { $StorageWorkers }) | HeapPassHelpers=$HeapPassHelpers | PGO=$ProfileGuided | ComposedBorderless=$ComposedBorderless | TraceHitches=$TraceHitches"
     Write-Host 'Full preload; known pipeline cache preserved. Unseen PSOs may still be needed.'
-    # Backups and launcher initialization can consume memory after the first check.
-    $freeMB = [math]::Floor([double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
-    if ($freeMB -lt $MinFreeRamMB) { throw 'Available RAM fell below the launch floor after backup; game remains closed.' }
+    # A small, transient dip during the verified backup should not abort Play.
+    # Keep the same hard floor and do not launch if it does not recover.
+    Wait-NexusLaunchRam -MinimumMB $MinFreeRamMB
     $playError = $null
     try {
         Invoke-Native $exe @('run',$GameExe,'--execute','--console','series-s')
