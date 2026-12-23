@@ -4313,11 +4313,19 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
 #[test]
 fn indirect_budget_rejects_removed_fences_before_landing() {
     let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
-    assert_eq!(landable(&line, [1, 5]), Some(0));
-    assert_eq!(landable(&line, [2, 4]), Some(2));
-    assert_eq!(landable(&line, [2, 5]), Some(4));
-    assert_eq!(landable(&line, [u64::MAX, 5]), None);
-    assert_eq!(landable(&line, [2, u64::MAX]), None);
+    assert_eq!(landable(line.iter().copied(), [1, 5]), Some(0));
+    assert_eq!(landable(line.iter().copied(), [2, 4]), Some(2));
+    assert_eq!(landable(line.iter().copied(), [2, 5]), Some(4));
+    assert_eq!(landable(line.iter().copied(), [u64::MAX, 5]), None);
+    assert_eq!(landable(line.iter().copied(), [2, u64::MAX]), None);
+    let visits = std::cell::Cell::new(0);
+    let seen = line.iter().copied().inspect(|_| visits.set(visits.get() + 1));
+    assert_eq!(landable(seen, [2, 4]), Some(2));
+    assert_eq!(visits.get(), 3, "never inspect flights beyond the first unfinished one");
+    visits.set(0);
+    let seen = line.iter().copied().inspect(|_| visits.set(visits.get() + 1));
+    assert_eq!(landable(seen, [u64::MAX, 5]), None);
+    assert_eq!(visits.get(), 0, "a removed device never lands anything");
 }
 
 #[cfg(test)]
@@ -10294,11 +10302,16 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
 /// A removed device reports MAX, which proves no flight is safe to recycle.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+fn landable(
+    line: impl IntoIterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Option<usize> {
     if completed.contains(&u64::MAX) {
         return None;
     }
-    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
+    // Look only at the completed prefix rather than allocating a fence
+    // snapshot for the entire queue while the submission lock needs LINE.
+    Some(line.into_iter().take_while(|f| f.is_none_or(|(q, f)| f <= completed[q])).count())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -12662,17 +12675,13 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                let fence_of = |item: &Late| match item {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                };
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let Some(n) = landable(&fences, completed) else {
+                let Some(n) = landable(line.line.iter().map(fence_of), completed) else {
                     // Never hold LINE during a driver query, a wait for the
                     // thread that reports, or logging.
                     drop(line);
@@ -12684,7 +12693,7 @@ fn relay_worker() {
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(line.line.first().and_then(fence_of).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
