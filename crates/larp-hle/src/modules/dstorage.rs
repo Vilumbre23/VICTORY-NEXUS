@@ -592,6 +592,9 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start_read` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// Prevent a lane's old byte history from delaying a front read for too long.
+/// Preserve inter-class weights, staging limits, and realtime ring ordering.
+const LANE_AGE_LIMIT: Duration = Duration::from_millis(250);
 
 // Order realtime (class 3) queues FIFO so the title's 16-slot streaming ring
 // drains in retirement order, while serving any other polled realtime queue
@@ -1280,8 +1283,14 @@ impl Lanes {
         let barrier_prio = self.barrier_prio;
         // The title's 16-slot streaming ring creates one realtime (class 3) queue per slot and
         // retires slots strictly in FIFO order; ordering class 3 by `seq` avoids WRR HoL blocking.
-        let key = |l: &Lane, seq: u64| {
-            (clock[l.class], l.class, if barrier_prio && l.class == 3 { 0 } else { l.clock }, seq)
+        let now = Instant::now();
+        let key = |l: &Lane, seq: u64, submitted: &Submission| {
+            // Keep weighted fairness between classes and the explicit realtime
+            // FIFO policy. Within other classes, a front waiting over 250 ms
+            // is ordered by submission sequence rather than historic bytes.
+            let fifo = (barrier_prio && l.class == 3)
+                || now.saturating_duration_since(submitted.at) >= LANE_AGE_LIMIT;
+            (clock[l.class], l.class, !fifo, if fifo { 0 } else { l.clock }, seq)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
@@ -1292,8 +1301,8 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, ..) = l.reads.front()?;
-                let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq));
+                let (seq, req, submitted, _) = l.reads.front()?;
+                let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq, submitted));
                 Some((order, id, staging_bytes(req)))
             })
             .min_by_key(|&(k, ..)| k)?;
@@ -1305,8 +1314,8 @@ impl Lanes {
                 self.lanes
                     .iter()
                     .filter_map(|(&id, l)| {
-                        let (seq, req, ..) = l.reads.front()?;
-                        fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                        let (seq, req, submitted, _) = l.reads.front()?;
+                        fits(staging_bytes(req)).then_some((key(l, *seq, submitted), id))
                     })
                     .min_by_key(|&(k, _)| k)
             } else {
@@ -1325,8 +1334,8 @@ impl Lanes {
             // Every earlier front was skipped for lack of space. Count only
             // actual starts, never failed probes or a priority change.
             for lane in self.lanes.values_mut() {
-                if let Some((seq, ..)) = lane.reads.front()
-                    && key(lane, *seq) < admitted
+                if let Some((seq, _, submitted, _)) = lane.reads.front()
+                    && key(lane, *seq, submitted) < admitted
                 {
                     lane.bypasses += 1;
                     stats::bypassed(lane.bypasses);
@@ -3986,6 +3995,56 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn aged_lane_front_does_not_wait_behind_its_byte_history() {
+        for capped in [false, true] {
+            let mut lanes = test_lanes(16 << 20);
+            lanes.lanes.insert(1, Lane::new(1, 32));
+            lanes.lanes.insert(2, Lane::new(1, 32));
+            push_read(&mut lanes, 1, 4096);
+            push_read(&mut lanes, 2, 4096);
+            let old = lanes.lanes.get_mut(&2).unwrap();
+            old.clock = 1 << 30;
+            old.reads.front_mut().unwrap().2.at =
+                Instant::now().checked_sub(LANE_AGE_LIMIT + Duration::from_millis(10)).unwrap();
+            if capped {
+                lanes.lanes.get_mut(&1).unwrap().bypasses = MAX_HOL_BYPASS;
+            }
+            // A staging-blocked lane at the bypass bound still wins.
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, if capped { 1 } else { 2 });
+            lanes.finish(&job, Ok(()));
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, if capped { 2 } else { 1 });
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn aging_does_not_change_normal_weighted_or_realtime_fifo_order() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(1, 32));
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        lanes.lanes.get_mut(&1).unwrap().clock = 1 << 30;
+        let first = lanes.start().unwrap();
+        assert_eq!(first.lane, 2);
+        lanes.finish(&first, Ok(()));
+
+        let mut lanes = test_lanes(16 << 20);
+        lanes.barrier_prio = true;
+        lanes.lanes.insert(1, Lane::new(2, 32));
+        lanes.lanes.insert(2, Lane::new(2, 32));
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        lanes.lanes.get_mut(&2).unwrap().reads.front_mut().unwrap().2.at =
+            Instant::now().checked_sub(LANE_AGE_LIMIT + Duration::from_millis(10)).unwrap();
+        let first = lanes.start().unwrap();
+        assert_eq!(first.lane, 1, "the realtime ring stays FIFO");
+        lanes.finish(&first, Ok(()));
     }
 
     #[test]
