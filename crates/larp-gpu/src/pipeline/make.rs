@@ -3252,8 +3252,23 @@ fn set_worker_phase(flag: &AtomicBool, active: bool) {
 /// not at their next poll. Without QUEUE held, a worker about to park can miss
 /// the wake and then polls 100 ms later.
 pub(crate) fn memory_freed() {
-    headroom::invalidate();
-    Work::Parked.signal().notify_all();
+    wake_memory_waiters(&QUEUE, Work::Parked.signal(), Work::Any.signal(), headroom::invalidate);
+}
+
+// The trimmer calls this after releasing its own state lock. Publish the new
+// memory generation and notify under the same queue lock used by next() when
+// it checks the memory predicate and enters a wait. Also wake Any workers
+// briefly deferring drawn work while a pressure check is in progress.
+fn wake_memory_waiters<T>(
+    queue: &Mutex<T>,
+    parked: &Condvar,
+    any: &Condvar,
+    invalidate: impl FnOnce(),
+) {
+    let _queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    invalidate();
+    parked.notify_all();
+    any.notify_all();
 }
 
 /// When all spawns failed, a draw must still serialize with a warm-up's
@@ -5010,6 +5025,36 @@ mod tests {
         assert_eq!(queue.push(&p, REQUESTED), Some(true));
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn memory_notification_is_serialized_with_both_wait_predicates() {
+        for use_parked in [true, false] {
+            let queue = Mutex::new(());
+            let parked = Condvar::new();
+            let any = Condvar::new();
+            let changed = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let guard = queue.lock().unwrap();
+                let (entered, ready) = std::sync::mpsc::channel();
+                let queue_ref = &queue;
+                let parked_ref = &parked;
+                let any_ref = &any;
+                let changed_ref = &changed;
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    wake_memory_waiters(queue_ref, parked_ref, any_ref, || changed_ref.store(true, Ordering::Release));
+                });
+                ready.recv().unwrap();
+                assert!(!changed.load(Ordering::Acquire));
+                let signal = if use_parked { &parked } else { &any };
+                let (_guard, result) = signal.wait_timeout_while(
+                    guard, Duration::from_secs(5), |_| !changed.load(Ordering::Acquire),
+                ).unwrap();
+                assert!(!result.timed_out());
+                assert!(changed.load(Ordering::Acquire));
+            });
+        }
     }
 
     #[test]
