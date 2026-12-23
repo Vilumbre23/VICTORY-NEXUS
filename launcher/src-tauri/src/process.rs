@@ -24,6 +24,7 @@ use crate::config::GAME_EXE;
 mod diagnose;
 use diagnose::*;
 mod environment;
+mod shader_dirs;
 use crate::platform::LaunchContext;
 #[cfg(target_os = "linux")]
 pub(crate) use environment::dry_check;
