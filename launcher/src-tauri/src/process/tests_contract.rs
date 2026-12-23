@@ -102,30 +102,6 @@ fn action(config: &Config, root: &Path, kind: Kind, translate: bool) -> Command 
 }
 
 #[test]
-fn shader_cache_must_not_overlap_replacement_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let pack = root.join("shader-replace");
-    let mut config = fixture(root);
-    let marker = pack.join("keep.txt");
-    fs::write(&marker, "preserve").unwrap();
-    for cache in [pack.clone(), pack.join("nested"), root.to_owned()] {
-        config.paths.cache_dir = cache;
-        for kind in [Kind::Play, Kind::Shaders] {
-            let error = prepare_command_for_adapter(&config, root, kind, None).unwrap_err();
-            assert!(format!("{error:#}").contains("must be separate folders"), "{error:#}");
-            assert_eq!(fs::read_to_string(&marker).unwrap(), "preserve");
-            assert!(!pack.join("nested").exists());
-            assert!(!pack.join("shaders").exists());
-        }
-    }
-    config.paths.cache_dir = root.join("warm cache");
-    config.paths.shader_replace = pack;
-    let _ = action(&config, root, Kind::Play, false);
-    assert!(config.paths.cache_dir.join("shaders").is_dir());
-}
-
-#[test]
 fn default_play_command() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

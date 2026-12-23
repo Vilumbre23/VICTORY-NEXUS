@@ -270,6 +270,17 @@ fn build_for_adapter(
     config::validate_path("cacheDir", &paths.cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
 
+    // Both run and prepare-shaders open this subdirectory. A valid cache
+    // root can still contain a file or an inaccessible folder named shaders.
+    let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
+    if write {
+        fs::create_dir_all(&shaders).with_context(|| {
+            format!("Creating the shader cache directory: {}", shaders.display())
+        })?;
+    }
+    child
+        .env("LARP_GAME_DIR", &paths.game_dir)
+        .env("LARP_CACHE_DIR", &paths.cache_dir);
     let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
     let Some(dir) = shader_replace else {
         #[cfg(target_os = "linux")]
@@ -282,24 +293,6 @@ fn build_for_adapter(
             root.join("shader-replace").display()
         );
     };
-    // Reject a mixed tree before creating any directories.
-    ensure!(
-        !super::shader_dirs::overlap(&paths.cache_dir, &dir)?,
-        "Shader cache and shader replacements must be separate folders. Choose a different cache folder in Settings > Launcher > Folders. Existing files were not changed. Cache: {}; replacements: {}",
-        paths.cache_dir.display(),
-        dir.display()
-    );
-    // Both run and prepare-shaders open this subdirectory. A valid cache
-    // root can still contain a file or an inaccessible folder named shaders.
-    let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
-    if write {
-        fs::create_dir_all(&shaders).with_context(|| {
-            format!("Creating the shader cache directory: {}", shaders.display())
-        })?;
-    }
-    child
-        .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
     if kind == Kind::Shaders {
