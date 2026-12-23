@@ -2572,6 +2572,9 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    if size.contains(&0) || window.contains(&0) || inputs.render.contains(&0) || inputs.vectors_size.contains(&0) {
+        return failed(&mut earlier, "invalid_extent");
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -2603,7 +2606,10 @@ fn streamline_frame(
     // Both the copied and stretched HUD-less pictures use the swap-chain
     // format. The copy descriptions are ordered depth, then motion vectors.
     let [depth, vectors] = &inputs.copies.made_for;
-    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let Some(formats) = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format)
+        .with_color_size(window) else {
+        return failed(&mut earlier, "invalid_color_extent");
+    };
     let at = Instant::now();
     let mut usual = None;
     let previous = earlier.as_ref().filter(|old| {

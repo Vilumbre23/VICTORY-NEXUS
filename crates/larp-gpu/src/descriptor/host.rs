@@ -2938,15 +2938,18 @@ impl HostHeap {
             }
         }
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+            // Keep writes separate from actual draw/heap-pass requests.
+            // A high initialization write must not hide the first later
+            // attempt to read an unrepresented title slot.
+            static HIGHEST: [std::sync::atomic::AtomicU64; 2] =
+                [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+            if HIGHEST[usize::from(for_draw)].fetch_max(u64::from(index) + 1, std::sync::atomic::Ordering::Relaxed) < u64::from(index) + 1 {
                 tracing::warn!(
                     index,
                     count = self.count,
                     for_draw,
-                    "host view heap: a title slot past its end, not made"
+                    sampler = self.sampler,
+                    "host descriptor heap: a title slot past its represented range, not made"
                 );
             }
             return (Mirrored::Resolved(None), None, false);
