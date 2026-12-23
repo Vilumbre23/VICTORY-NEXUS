@@ -1838,6 +1838,15 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
         (("vertex", "0260409b066ffdbe"), "4144eaa5e864f64c") |
         (("mesh", "49c2ee5f1a758bf0"), "726bf0324e615ffd") |
         (("vertex", "dfafaf385b2f94e8"), "3fcf2e878b000017") |
+        // VICTORY-NEXUS: the 0.9.1 transition freeze had three further
+        // distinct vertex/pixel PSOs over 1 s; the following transition
+        // also blocked on three mesh/pixel PSOs. Keep exact stage pairs.
+        (("vertex", "e3c73deaeb0bd936"), "a1f08b8b7d514a39") |
+        (("vertex", "3c5c65da75c5a0ad"), "1d4d2029c33ad76f") |
+        (("vertex", "ca5fa787aecf4e22"), "1092022f53279ee7") |
+        (("mesh", "11dabf904dbac60f"), "40ffcb23278729db") |
+        (("mesh", "7568b4b35f3f5592"), "49f7165e4cfef27a") |
+        (("mesh", "d62bc405f614313a"), "7e0ecc6032631709") |
         (("mesh", "f967ec7ce0b9a469"), "7e32d16aaae63999") |
         (("mesh", "afa8b72f7a6e0236"), "5a85914b4dbf77fa") |
         (("vertex", "6afab03d484fdba3"), "397891dd39597b0b") |
@@ -1860,19 +1869,26 @@ fn cut_limit<'a>(
     }
 }
 
-// Keep the two experiments independent and opt-in. The old drawn-only,
-// off and explicit broad modes retain their existing semantics.
+// Native Windows Auto uses the bounded, exact-pair transition preloads.
+// Sibling speculation remains opt-in; all other modes retain their semantics.
 #[derive(Clone, Copy, Default)]
 struct Predictions {
     cuts: bool,
     siblings: bool,
 }
 
+fn transition_preload_enabled(value: Option<&std::ffi::OsStr>, native_windows: bool) -> bool {
+    value.map_or(native_windows, |v| v == "1")
+}
+
 fn predictions() -> Predictions {
     static PLAN: OnceLock<Predictions> = OnceLock::new();
     *PLAN.get_or_init(|| {
         let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
+        let cuts = transition_preload_enabled(
+            std::env::var_os("LARP_CUT_PSO_PRELOAD").as_deref(),
+            cfg!(windows) && !crate::host::on_wine(),
+        );
         let siblings = enabled("LARP_WARM_SIBLINGS");
         if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
             Predictions { cuts, siblings }
@@ -5255,6 +5271,37 @@ mod tests {
         assert!(!matches(&[("mesh", vertex.1), pixel]));
         assert!(!matches(&[vertex, ("pixel", "84115dd138edbac6")]));
         assert!(!matches(&[vertex, pixel, mesh]));
+    }
+
+    #[test]
+    fn native_transition_preloads_default_on_only_without_an_override() {
+        use std::ffi::OsStr;
+        assert!(transition_preload_enabled(None, true));
+        assert!(!transition_preload_enabled(None, false));
+        for native in [true, false] {
+            assert!(transition_preload_enabled(Some(OsStr::new("1")), native));
+            assert!(!transition_preload_enabled(Some(OsStr::new("0")), native));
+            assert!(!transition_preload_enabled(Some(OsStr::new("")), native));
+        }
+    }
+
+    #[test]
+    fn nexus_transition_pairs_do_not_admit_other_materials() {
+        for (stage, hash, pixel_hash) in [
+            ("vertex", "e3c73deaeb0bd936", "a1f08b8b7d514a39"),
+            ("vertex", "3c5c65da75c5a0ad", "1d4d2029c33ad76f"),
+            ("vertex", "ca5fa787aecf4e22", "1092022f53279ee7"),
+            ("mesh", "11dabf904dbac60f", "40ffcb23278729db"),
+            ("mesh", "7568b4b35f3f5592", "49f7165e4cfef27a"),
+            ("mesh", "d62bc405f614313a", "7e0ecc6032631709"),
+        ] {
+            let first = (stage, hash);
+            let pixel = ("pixel", pixel_hash);
+            assert!(cut_pair(first, pixel));
+            assert!(cut_pair(pixel, first));
+            assert!(!cut_pair(first, ("pixel", "unseen")));
+            assert!(!cut_pair(("compute", hash), pixel));
+        }
     }
 
     #[test]
