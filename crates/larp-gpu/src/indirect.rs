@@ -522,47 +522,6 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX) && spec.2.div_ceil(RECORDS_PER_GROUP) <= PART).then_some(bytes)
 }
 
-/// Why an indirect command could not be recorded. Keep the failure state
-/// distinct from valid empty or masked-out graphics work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Failure {
-    MissingSignature,
-    UnsupportedLayout,
-    MissingArguments,
-    MissingCount,
-    InvalidRecords,
-    MissingList,
-    SkippedPipeline,
-    BuilderPipeline,
-    PipelineUnavailable,
-    PipelineMismatch,
-    ArgumentsUnavailable,
-    CountUnavailable,
-    UnalignedHostOffset,
-    ClampUnavailable,
-    HostSignatureUnavailable,
-    BindUnavailable,
-}
-
-/// A required split cannot turn into a direct execution if the host
-/// rejects its signature. Do not ask for a signature on an exempt path.
-pub(crate) fn require_split_signature<T>(
-    parts: Option<T>, available: impl FnOnce() -> bool,
-) -> Result<Option<T>, Failure> {
-    if parts.is_some() && !available() {
-        return Err(Failure::HostSignatureUnavailable);
-    }
-    Ok(parts)
-}
-
-#[cfg(test)]
-#[test]
-fn required_split_must_not_fall_through_to_a_direct_dispatch() {
-    assert_eq!(require_split_signature(Some((1, 2)), || false), Err(Failure::HostSignatureUnavailable));
-    assert_eq!(require_split_signature(Some((1, 2)), || true), Ok(Some((1, 2))));
-    assert_eq!(require_split_signature::<(u32, u32)>(None, || panic!("no split needed")), Ok(None));
-}
-
 /// A title buffer before a shadow lookup can widen it to an alias or an
 /// entire allocation. Offsets are relative to this particular resource.
 #[derive(Clone, Copy)]
@@ -932,7 +891,7 @@ pub(crate) enum Bound {
     Writer = 1,
     /// The writer adds once per 16x16 tile (32,640 at padded 3840x2176).
     /// The separate packed lighting list also needs its X coordinate
-    /// widened past 4096 render pixels (larp-ultrawide's tiles module).
+    /// widened past 4096 render pixels (larp-shader's wide_tiles module).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks

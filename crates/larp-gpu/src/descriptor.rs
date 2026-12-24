@@ -105,43 +105,12 @@ impl PendingWrites {
         }
     }
 
-    // Replay reads the current record, not the record at enqueue time.
-    // Keep the first occurrence of every slot (as recovery already does),
-    // without allocating a hash entry per slot for a dense title heap.
-    fn take_unique(&mut self) -> Vec<u32> {
-        let mut pending = std::mem::take(self);
-        if pending.retry.is_none() {
-            unique_slots(&mut pending.slots);
-        }
-        pending.slots
-    }
-
     fn queue(&mut self, range: std::ops::Range<u32>) {
         if let Some(retry) = &mut self.retry {
             self.slots.extend(range.filter(|&i| retry.seen.insert(i)));
         } else {
             self.slots.extend(range);
         }
-    }
-}
-
-fn unique_slots(slots: &mut Vec<u32>) {
-    let Some(highest) = slots.iter().copied().max() else { return };
-    let words = highest as usize / 64 + 1;
-    if words <= slots.len().div_ceil(8) {
-        let mut seen = vec![0u64; words];
-        slots.retain(|&i| {
-            let word = &mut seen[i as usize / 64];
-            let bit = 1u64 << (i % 64);
-            let fresh = *word & bit == 0;
-            *word |= bit;
-            fresh
-        });
-    } else {
-        // Sparse ranges must not allocate a bitmap proportional to a high
-        // index; the usual recovery path already uses a sparse set.
-        let mut seen = std::collections::HashSet::new();
-        slots.retain(|&i| seen.insert(i));
     }
 }
 
@@ -200,7 +169,7 @@ impl Heap {
             pending.failed(now());
             return None;
         };
-        for i in pending.take_unique() {
+        for i in std::mem::take(&mut *pending).slots {
             h.mirror(i, self.start + u64::from(i) * step, false);
         }
         let h = Arc::new(h);
@@ -2876,25 +2845,6 @@ mod shader_heap_tests {
         assert!(std::ptr::eq(made, cached));
         with_host_range(&heap, 0, 1, |h| assert!(std::ptr::eq(made, h)));
         assert!(heap.pending.lock().unwrap().slots.is_empty());
-    }
-
-    #[test]
-    fn pending_replay_mirrors_each_current_slot_once_in_first_write_order() {
-        let mut pending = PendingWrites::default();
-        pending.queue(0..128);
-        pending.queue(32..96);
-        pending.queue(128..140);
-        pending.queue(0..2);
-        assert_eq!(pending.take_unique(), (0..140).collect::<Vec<_>>());
-        assert!(pending.slots.is_empty());
-        let mut sparse = vec![u32::MAX, 1, u32::MAX, 2, 1];
-        unique_slots(&mut sparse);
-        assert_eq!(sparse, [u32::MAX, 1, 2]);
-        pending.queue(4..6);
-        pending.failed(Instant::now());
-        pending.queue(3..6);
-        assert_eq!(pending.take_unique(), [4, 5, 3]);
-        assert!(pending.retry.is_none());
     }
 
     #[test]

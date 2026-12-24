@@ -3048,18 +3048,10 @@ fn execute_indirect_back(
     count_offset: u64,
     rr_frame: u64,
 ) {
-    use crate::indirect::Failure;
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     let Some((stride, args)) = crate::signature::layout(signature) else {
-        count_draw();
-        indirect_dropped(0, &[], max, None, offset, !count.is_null(), Failure::MissingSignature);
         return;
     };
-    if matches!(args, [[2 | 105, ..]]) {
-        count_dispatch();
-    } else {
-        count_draw();
-    }
     let buffer = |resource, offset| {
         crate::resource::buffer_bytes(resource).map(|(p, width)| crate::indirect::Buffer {
             base: p as u64,
@@ -3069,110 +3061,83 @@ fn execute_indirect_back(
     };
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
-    let mut outcome = Err(Failure::UnsupportedLayout);
+    let mut ran = false;
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let spec = (kind, stride, max);
-        let records = checked_indirect_records(spec, source, counter, !count.is_null());
+        let records = source
+            .filter(|_| count.is_null() || counter.is_some())
+            .and_then(|src| crate::indirect::records(spec, src, counter));
         // A valid zero-count command reads no argument records and cannot
         // affect a query. In particular, offset == width needs no shadow.
-        if max == 0 && records.is_ok() {
+        if max == 0 && records.is_some() {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        if records.is_err() {
+        if records.is_none() {
             crate::pipeline::note_why(format!(
                 "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
                 source.map(|b| b.width),
                 counter.map(|b| b.width),
             ));
         }
-        if let Some(back) = back.filter(|back| back.host.is_some()) {
+        if let Some(back) = back {
             with_back_state(back, |list, s| {
-                outcome = records.and_then(|r| s.execute_indirect(list, spec, r, rr_frame));
+                ran = records.is_some_and(|r| s.execute_indirect(list, spec, r, rr_frame));
                 if kind != DISPATCH {
-                    s.queried(list, outcome.is_ok());
+                    s.queried(list, ran);
                 }
             });
-        } else {
-            outcome = records.and(Err(Failure::MissingList));
         }
     }
-    if let Err(reason) = outcome {
-        indirect_dropped(stride, args, max, source, offset, !count.is_null(), reason);
+    if !ran {
+        indirect_dropped(signature, stride, args, max, source, offset, !count.is_null());
     }
 }
 
-fn checked_indirect_records(
-    spec: (u32, u32, u32),
-    source: Option<crate::indirect::Buffer>,
-    count: Option<crate::indirect::Buffer>,
-    counted: bool,
-) -> Result<crate::indirect::Records, crate::indirect::Failure> {
-    use crate::indirect::Failure;
-    if !matches!(spec.0, 0 | 1 | 2 | 10) {
-        return Err(Failure::UnsupportedLayout);
-    }
-    let source = source.ok_or(Failure::MissingArguments)?;
-    if counted && count.is_none() {
-        return Err(Failure::MissingCount);
-    }
-    crate::indirect::records(spec, source, if counted { count } else { None })
-        .ok_or(Failure::InvalidRecords)
-}
-
-fn indirect_failure_key(stride: u32, args: &[[u32; 4]], reason: crate::indirect::Failure) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (stride, args, reason).hash(&mut h);
-    h.finish()
-}
-
-/// Counts an indirect execution that was not recorded. Log each layout
-/// and failure separately; reusing a COM address must not hide a new reason.
+/// Counts an indirect execution that was not recorded, and says so once per
+/// signature.
 #[cold]
 #[inline(never)]
 fn indirect_dropped(
+    signature: This,
     stride: u32,
     args: &[[u32; 4]],
     max: u32,
     source: Option<crate::indirect::Buffer>,
     offset: u64,
     counted: bool,
-    reason: crate::indirect::Failure,
 ) {
     #[cfg(feature = "diagnostics")]
-    if reason == crate::indirect::Failure::UnsupportedLayout {
+    if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
-        static RECENT: [std::cell::Cell<Option<u64>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
-    let key = indirect_failure_key(stride, args, reason);
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    let key = signature as usize;
     let first = RECENT.with(|recent| {
-        let index = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
         let slot = &recent[index];
         if slot.replace(Some(key)) == Some(key) {
             return false;
         }
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = seen.get_or_insert_with(Default::default);
-        seen.len() < 512 && seen.insert(key)
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
     });
     if first {
         tracing::warn!(
-            ?reason,
             stride,
             ?args,
             max,
+            address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),
             offset,
             counted,
-            "indirect execution: dropped (said once per layout and reason)"
+            "indirect execution: dropped (said once per signature)"
         );
     }
 }
@@ -3185,7 +3150,7 @@ fn indirect_dropped(
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
-/// once per layout and reason).
+/// once per signature).
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -3195,6 +3160,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    count_draw();
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     // SAFETY: the sole recorder owns this list, with nothing left to translate.
@@ -3209,23 +3175,6 @@ extern "system" fn execute_indirect(
         count_offset,
         crate::rr::next_upscale(),
     );
-}
-
-#[cfg(test)]
-#[test]
-fn indirect_failures_keep_invalid_data_apart_from_missing_resources_and_pipeline() {
-    use crate::indirect::{Buffer, Failure};
-    let src = Buffer { base: 0x1000, width: 40, offset: 0 };
-    let spec = (1, 20, 2);
-    assert!(matches!(checked_indirect_records(spec, None, None, false), Err(Failure::MissingArguments)));
-    assert!(matches!(checked_indirect_records(spec, Some(src), None, true), Err(Failure::MissingCount)));
-    assert!(matches!(checked_indirect_records(spec, Some(Buffer { offset: 4, ..src }), None, false), Err(Failure::InvalidRecords)));
-    assert!(checked_indirect_records(spec, Some(src), None, false).is_ok());
-    let args = [[1, 0, 0, 0]];
-    assert_ne!(indirect_failure_key(20, &args, Failure::InvalidRecords),
-        indirect_failure_key(20, &args, Failure::PipelineUnavailable));
-    assert_ne!(indirect_failure_key(20, &args, Failure::InvalidRecords),
-        indirect_failure_key(24, &args, Failure::InvalidRecords));
 }
 
 /// Indirect executions dropped since the last call.
@@ -3293,22 +3242,13 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        self.holds_with(|address, bytes| crate::host::read_into(address as *const u8, bytes))
-    }
-
-    // A known unconditional comparison needs no kernel read at every
-    // submission/signal. Preserve the existing unmapped-memory behavior
-    // and list boundaries: these can still order GPU work.
-    fn holds_with(&self, read: impl FnOnce(usize, &mut [u8]) -> bool) -> bool {
         let (address, bytes) = self.place();
-        if address == 0 || !matches!(self.comparison, 1..=7)
-            || (self.mask == Some(0) && self.holds_for(0))
-        {
+        if address == 0 {
             return true;
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !read(address, &mut raw[..bytes]) {
+        if !crate::host::read_into(address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
@@ -3343,30 +3283,6 @@ impl ValueWait {
             _ => true,
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn unconditional_value_wait_avoids_read_but_real_predicates_still_read() {
-    let mut wait = ValueWait { address: 0x1000, comparison: 8, reference: 0, mask: None };
-    assert!(wait.holds_with(|_, _| panic!("always must not read")));
-    wait.comparison = 99;
-    assert!(wait.holds_with(|_, _| panic!("existing unknown comparison is always met")));
-    wait.comparison = 3;
-    assert!(!wait.holds_with(|at, bytes| {
-        assert_eq!((at, bytes.len()), (0x1000, 8));
-        bytes.copy_from_slice(&1u64.to_le_bytes());
-        true
-    }));
-    assert!(wait.holds_with(|_, _| false), "existing unavailable-memory policy");
-    wait.mask = Some(0);
-    assert!(wait.holds_with(|_, _| panic!("masked equality is constant")));
-    wait.reference = 1;
-    assert!(!wait.holds_with(|_, bytes| {
-        assert_eq!(bytes.len(), 4);
-        bytes.copy_from_slice(&0u32.to_le_bytes());
-        true
-    }));
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {

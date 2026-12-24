@@ -370,7 +370,7 @@ impl Caps {
 /// is busy.
 fn held_for_cap() -> Option<u64> {
     let guard = STATE.try_lock().ok()?;
-    Some(guard.as_ref().map_or(0, |st| st.kept().max(st.tail_bytes.saturating_mul(TAIL_SHARE))))
+    Some(guard.as_ref().map_or(0, State::held_for_cap))
 }
 
 /// Samples the host's cap, reusing the last sample between refreshes.
@@ -1113,8 +1113,11 @@ struct State {
     resting_small: Vec<u32>,
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
-    /// ([`State::settle_for_take`]).
+    /// ([`State::settle_for_take`] or [`State::reclaim_resting`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Where the next low-RAM sweep resumes. A long read must not hide
+    /// completed blocks behind it.
+    resting_cursor: usize,
     /// Pages inherited from earlier reservations. Drain through decommit
     /// before reuse, since a fresh reservation can have the same address.
     inherited: Vec<u32>,
@@ -1196,6 +1199,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static RECLAIM_PROBE: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+
+/// Storage's nonblocking version of the pager's in-flight check. Report
+/// true for a possible writer, including when a queue cannot be inspected.
+pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
+    let _ = RECLAIM_PROBE.set(may_write);
+}
+
 /// Bytes kept for reuse, None while the pager is busy (for the log).
 pub(crate) fn kept_bytes() -> Option<u64> {
     let guard = STATE.try_lock().ok()?;
@@ -1230,7 +1241,8 @@ pub(crate) fn reclaim_kept() {
 }
 
 /// Brings what is kept nearer to `caps`. Returns what is left, as
-/// [`held_for_cap`] counts it.
+/// [`held_for_cap`] counts it. None also asks the worker to revisit a
+/// possible writer or a failed decommit when no warm pages remain.
 fn sweep_kept(caps: Caps) -> Option<u64> {
     sweep_to(|st| {
         st.set_caps(caps);
@@ -1241,16 +1253,24 @@ fn sweep_kept(caps: Caps) -> Option<u64> {
 /// Brings what is kept under the cap `cap` says, in at most 16 decommits.
 /// Skips a busy pager.
 fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
+    const LIMIT: usize = 16;
     let pending = {
         let mut guard = STATE.try_lock().ok()?;
         let Some(st) = guard.as_mut() else { return Some(0) };
         let cap = cap(st);
-        st.settle_inherited(16);
-        st.enforce_cap_within(cap, 16);
-        st.take_pending_up_to(16)
+        st.settle_inherited(LIMIT);
+        if let Some(&may_write) = RECLAIM_PROBE.get() {
+            st.reclaim_resting(LIMIT, may_write);
+        }
+        st.enforce_cap_within(cap, LIMIT);
+        st.take_pending_up_to(LIMIT)
     };
     finish_decommits(pending);
-    held_for_cap()
+    let guard = STATE.try_lock().ok()?;
+    let Some(st) = guard.as_ref() else { return Some(0) };
+    let held = st.held_for_cap();
+    let retry = !st.pending_decommits.is_empty() || (!st.resting.is_empty() && RECLAIM_PROBE.get().is_some());
+    if held == 0 && retry { None } else { Some(held) }
 }
 
 impl Drop for State {
@@ -1306,6 +1326,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting_small: Vec::new(),
             resting: Vec::new(),
+            resting_cursor: 0,
             inherited,
             counted: 0,
             arena_gen: ARENA_GEN.fetch_add(1, Ordering::AcqRel),
@@ -1390,7 +1411,10 @@ impl State {
     }
 
     fn written_range(at: usize, len: usize) -> bool {
-        let Some(f) = IN_FLIGHT.get() else { return false };
+        IN_FLIGHT.get().is_some_and(|&f| Self::probe(f, at, len))
+    }
+
+    fn probe(f: fn(usize, usize) -> bool, at: usize, len: usize) -> bool {
         let started = std::time::Instant::now();
         let written = f(at, len);
         add(IN_FLIGHT_ASKS, 1);
@@ -1420,6 +1444,10 @@ impl State {
     /// Bytes kept for reuse: warm blocks and live blocks' tails.
     fn kept(&self) -> u64 {
         self.warm.bytes + self.tail_bytes
+    }
+
+    fn held_for_cap(&self) -> u64 {
+        self.kept().max(self.tail_bytes.saturating_mul(TAIL_SHARE))
     }
 
     fn admission(&self) -> Admission {
@@ -1519,6 +1547,25 @@ impl State {
             self.pending_decommits.push(PendingDecommit { page, order: Some(0), committed: 1 });
             false
         });
+    }
+
+    /// The last read can finish without a subsequent allocation. Bound
+    /// both probes and decommits per sweep. Shared pages with
+    /// live slots never enter this list.
+    fn reclaim_resting(&mut self, limit: usize, may_write: fn(usize, usize) -> bool) {
+        let probes = limit.saturating_sub(self.pending_decommits.len());
+        if self.resting.len() <= probes || self.resting_cursor >= self.resting.len() {
+            self.resting_cursor = 0;
+        }
+        for _ in 0..probes {
+            let Some(&(page, order, committed)) = self.resting.get(self.resting_cursor) else { break };
+            if Self::probe(may_write, self.address(page), PAGE << order) {
+                self.resting_cursor += 1;
+            } else {
+                self.resting.swap_remove(self.resting_cursor);
+                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+            }
+        }
     }
 
     fn settle_for_take(&mut self) {
@@ -1924,7 +1971,9 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
+    #[cfg(test)]
     waiters: [AtomicUsize; N],
+    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1932,7 +1981,9 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
+            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
+            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -1949,6 +2000,7 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
+        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -1956,6 +2008,7 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -2024,6 +2077,7 @@ impl RefusalKind {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -2089,8 +2143,10 @@ fn reset_refusal_spin() {
     }
 }
 
+#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
+#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -2098,6 +2154,7 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -2140,15 +2197,12 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 }
 
 /// Keep the short burst and yield from RussianSanta12's larpcity/larp#6659.
-/// On sustained pressure, wait for the relevant free signal or the same
-/// short timeout, after releasing both allocation locks. Previously the
-/// wake-up path existed only in tests; live requests always slept.
+/// Sleep only on sustained pressure, after releasing both locks.
 fn backoff_refusal(kind: RefusalKind) {
-    let epoch = kind.epoch();
-    match refusal_backoff(note_refusal(kind, epoch)) {
+    match refusal_backoff(note_refusal(kind, kind.epoch())) {
         RefusalBackoff::Spin => {}
         RefusalBackoff::Yield => std::thread::yield_now(),
-        RefusalBackoff::Sleep(delay) => kind.wait_timeout_with_hook(epoch, delay, || {}),
+        RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
     }
 }
 
@@ -2649,20 +2703,7 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (
     if next(used, budget) == budget {
         return (None, held);
     }
-    let l = Locked::take();
-    let before = l.budget();
-    let changed = apply_elastic_step(&l, next);
-    drop(l);
-    // Actual budget growth can admit a refused allocation without any free.
-    // Wake after the title lock is released, never on shrink or a no-op.
-    notify_budget_growth(before, changed);
-    (changed, held)
-}
-
-fn notify_budget_growth(before: u64, changed: Option<u64>) {
-    if changed.is_some_and(|next| next > before) {
-        notify_freed(true, FreedSlots::default());
-    }
+    (apply_elastic_step(&Locked::take(), next), held)
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
@@ -2821,24 +2862,6 @@ mod tests {
             assert_eq!(apply_elastic_step(t, step), Some(base));
             assert_eq!(t.budget(), base);
         });
-    }
-
-    #[test]
-    fn only_elastic_budget_growth_advances_refusal_signals() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let before = [
-            BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
-        ];
-        for unchanged in [None, Some(ELASTIC_STEP), Some(ELASTIC_STEP - 1)] {
-            notify_budget_growth(ELASTIC_STEP, unchanged);
-            assert_eq!([
-                BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
-            ], before);
-        }
-        notify_budget_growth(ELASTIC_STEP, Some(2 * ELASTIC_STEP));
-        assert_eq!([
-            BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
-        ], before.map(|epoch| epoch + 1));
     }
 
     #[test]
@@ -3233,6 +3256,7 @@ mod tests {
                 },
                 None,
             );
+            install_reclaim_probe(*IN_FLIGHT.get().unwrap());
             let len = pages * PAGE;
             let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
             assert!(!ptr.is_null(), "VirtualAlloc reserve failed");
@@ -4580,6 +4604,73 @@ mod tests {
             free_map(req.as_mut_ptr().cast());
             free_map(p1.as_mut_ptr().cast());
         }
+    }
+
+    #[test]
+    fn pressure_reclaims_a_returned_block_after_its_last_read_without_another_take() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, 4 * PAGE as u64);
+        TEST_HEADROOM.set_both(0);
+        let mut map = single_virtual_map(3 * PAGE as u64);
+        // SAFETY: a single live map in the test arena.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let at = map_dest(&map);
+        let first = (at, PAGE);
+        let last = (at + 3 * PAGE - 1, 1);
+        test_reads().extend([first, last]);
+        // SAFETY: release the map once, with both destinations still in flight.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        end_read(first);
+        assert_eq!(sweep_kept(cached_caps()), None);
+        assert_eq!(query_page_state(at), MEM_COMMIT);
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+
+        end_read(last);
+        assert_eq!(sweep_kept(cached_caps()), Some(0));
+        for page in 0..3 {
+            assert_eq!(query_page_state(at + page * PAGE), MEM_RESERVE);
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        let mut full = single_virtual_map(4 * PAGE as u64);
+        // SAFETY: a fresh map using the whole buddy, including its uncommitted tail.
+        assert!(unsafe { alloc_map(full.as_mut_ptr()) });
+        assert_eq!(map_dest(&full), at);
+        unsafe { free_map(full.as_mut_ptr()) };
+    }
+
+    #[test]
+    fn pressure_revisits_completed_blocks_behind_active_reads_and_retries_a_failed_trim() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(17, 17 * PAGE as u64);
+        let mut map = resource_map(17, &[PAGE as u64; 17]);
+        // SAFETY: seventeen whole pages in the test arena, held under two reads.
+        assert!(unsafe { alloc_map(map.as_mut_ptr().cast()) });
+        let busy = (arena.base, 16 * PAGE);
+        let last = (arena.base + 16 * PAGE, PAGE);
+        test_reads().extend([busy, last]);
+        unsafe { free_map(map.as_mut_ptr().cast()) };
+        end_read(last);
+        let asks = || FRAME[IN_FLIGHT_ASKS].load(Relaxed);
+        let before = asks();
+        assert_eq!(sweep_kept(cached_caps()), None);
+        assert_eq!(asks() - before, 16);
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+        FAIL_DECOMMIT.store(true, Relaxed);
+        assert_eq!(sweep_kept(cached_caps()), None);
+        assert!(!FAIL_DECOMMIT.load(Relaxed));
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+        assert_eq!(sweep_kept(cached_caps()), None);
+        assert_eq!(query_page_state(last.0), MEM_RESERVE);
+        for i in 0..16 {
+            assert_eq!(query_page_state(arena.base + i * PAGE), MEM_COMMIT);
+        }
+        end_read(busy);
+        assert_eq!(sweep_kept(cached_caps()), Some(0));
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        assert_eq!(query_page_state(arena.base), MEM_RESERVE);
     }
 
     #[test]

@@ -91,7 +91,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, IDXGISwapChain3};
 use windows::core::Interface;
 
-use crate::host::{Host, HostList, transition};
+use crate::host::{
+    HITCH_FG_LOCK, HITCH_FG_PRESENT, HITCH_FG_SUBMIT, Host, HostList, time_hitch, transition,
+};
 use crate::object::This;
 
 mod live;
@@ -1643,7 +1645,10 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        let submitted = time_hitch(HITCH_FG_SUBMIT, || {
+            host.run_own(&own.list, &self.fence, next)
+        });
+        if let Err(error) = submitted {
             crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1718,6 +1723,7 @@ impl Presenting {
         let (sync_interval, flags) = crate::host::present_params();
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
+        // fg_present_ms includes the wait for present_lock as well as Present.
         let entered = Instant::now();
         let hr = {
             let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1726,6 +1732,10 @@ impl Presenting {
         };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
+        crate::host::note_hitch_us(
+            HITCH_FG_PRESENT,
+            returned.duration_since(entered).as_micros() as u64,
+        );
         crate::host::presented(hr);
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
@@ -2081,14 +2091,14 @@ pub(crate) fn present(
         streamline_off(next);
     }
     if next != Some(Generator::Fsr) {
-        let mut fsr = held(&PRESENTING);
+        let mut fsr = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
         if running() == Some(Generator::Fsr) {
             switch(&mut fsr, host, swap_chain, (window, format), (Generator::Fsr, 0));
         }
         drop_finished(&mut fsr);
     }
     if next != Some(Generator::Dlss) {
-        let mut dlss = held(&SL_SIDE);
+        let mut dlss = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
         if let Some(side) = dlss.as_mut()
             && (!side.lists.is_empty() || !side.retiring.is_empty() || side.pictures.is_some()
                 || side.stretched.is_some() || side.warp_field.is_some())
@@ -2106,7 +2116,7 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
@@ -2398,13 +2408,6 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
-// A reset, a focus loss or a multiplier change can make the preceding
-// present ineligible for stuck-generator recovery. Do not mistake an
-// ineligible sample for a failure or use it as proof of recovery.
-fn stuck_evidence(focused: bool, continuous: bool, presented: u32) -> Option<bool> {
-    (focused && continuous).then_some(presented >= 2)
-}
-
 // A reset can discard the preceding present without invalidating the
 // enabled feature. Only the SDK status determines its reserve.
 fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
@@ -2555,8 +2558,8 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = take_submitted();
     let frame = crate::reflex::presenting_frame();
-    let mut earlier = held(&SL_EARLIER);
-    let mut side = held(&SL_SIDE);
+    let mut earlier = time_hitch(HITCH_FG_LOCK, || held(&SL_EARLIER));
+    let mut side = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
     if let Some(p) = side.as_mut() {
         p.reap();
     }
@@ -2579,9 +2582,6 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
-    if size.contains(&0) || window.contains(&0) || inputs.render.contains(&0) || inputs.vectors_size.contains(&0) {
-        return failed(&mut earlier, "invalid_extent");
-    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -2613,10 +2613,7 @@ fn streamline_frame(
     // Both the copied and stretched HUD-less pictures use the swap-chain
     // format. The copy descriptions are ordered depth, then motion vectors.
     let [depth, vectors] = &inputs.copies.made_for;
-    let Some(formats) = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format)
-        .with_color_size(window) else {
-        return failed(&mut earlier, "invalid_color_extent");
-    };
+    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
     let at = Instant::now();
     let mut usual = None;
     let previous = earlier.as_ref().filter(|old| {
@@ -2915,14 +2912,13 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    let evidence = stuck_evidence(focused, continuous, presented);
-    if focus_regained || evidence == Some(true) {
+    if focus_regained || presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
-    } else if evidence.is_none() {
-        // A loading/reset/transition interval is not proof that FG got
-        // stuck. Require a new consecutive run of eligible samples.
+    } else if !focused {
+        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
+        // never burn retry attempts while unfocused.
         STUCK.store(0, Relaxed);
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
@@ -3489,15 +3485,6 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
-    }
-
-    #[test]
-    fn stuck_detection_only_uses_continuous_focused_presents() {
-        assert_eq!(super::stuck_evidence(true, true, 1), Some(false));
-        assert_eq!(super::stuck_evidence(true, true, 3), Some(true));
-        assert_eq!(super::stuck_evidence(true, false, 1), None);
-        assert_eq!(super::stuck_evidence(true, false, 3), None);
-        assert_eq!(super::stuck_evidence(false, true, 1), None);
     }
 
     #[test]

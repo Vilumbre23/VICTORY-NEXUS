@@ -3604,30 +3604,13 @@ fn claim_pending(
     {
         return ready.remove(pos);
     }
-    // If the lightest has already been taken, a large submission used to
-    // scan READY repeatedly for every remaining candidate, under its lock.
-    // Index the live queue once only in this expensive fallback. Preserve the
-    // first slot for duplicate pointers and the first pending entry on a tie.
-    let mut positions = crate::host::FastMap::default();
-    let indexed = pending.len() >= 16 && ready.len() >= 16;
-    if indexed {
-        positions.reserve(ready.len());
-        for (pos, rec) in ready.iter().enumerate() {
-            positions.entry(Arc::as_ptr(rec) as usize).or_insert(pos);
-        }
-    }
     let mut best = None;
     for rec in pending {
         let size = if smallest { rec.remaining_work() } else { 0 };
         if best.is_some_and(|(_, weight)| size >= weight) {
             continue;
         }
-        let pos = if indexed {
-            positions.get(&(Arc::as_ptr(rec) as usize)).copied()
-        } else {
-            ready.iter().position(|r| Arc::ptr_eq(r, rec))
-        };
-        if let Some(pos) = pos {
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
             best = Some((pos, size));
             if size == 0 {
                 break;
@@ -6415,34 +6398,6 @@ mod scheduler_tests {
             while claim_pending(ready, &pending, true, 0, 0).is_some() {}
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
-        }
-    }
-
-    #[test]
-    fn large_claim_preserves_ties_and_ignores_already_taken_recordings() {
-        let missing = job(true);
-        missing.handed_words.store(1, Release);
-        let jobs: Vec<_> = (0..24).map(|i| {
-            let r = job(true);
-            r.handed_words.store(if i < 2 { 10 } else { 100 + i }, Release);
-            r
-        }).collect();
-        let unrelated = job(false);
-        let mut pending = vec![missing.clone()];
-        pending.extend(jobs.iter().cloned());
-        pending.push(jobs[0].clone());
-        for smallest in [false, true] {
-            let mut ready: VecDeque<_> = jobs.iter().rev().cloned().collect();
-            ready.push_front(unrelated.clone());
-            let mut expected = ready.clone();
-            for first in [&jobs[0], &jobs[1]] {
-                let pos = expected.iter().position(|r| Arc::ptr_eq(r, first)).unwrap();
-                expected.remove(pos);
-                let claimed = claim_pending(&mut ready, &pending, smallest, 6, 6).unwrap();
-                assert!(Arc::ptr_eq(&claimed, first));
-                assert_eq!(ready.len(), expected.len());
-                assert!(ready.iter().zip(&expected).all(|(got, want)| Arc::ptr_eq(got, want)));
-            }
         }
     }
 

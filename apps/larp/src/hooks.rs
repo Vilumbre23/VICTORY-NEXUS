@@ -243,31 +243,6 @@ struct FenceDesc {
 /// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
-// Record the early timeouts (including the startup burst), then bound the
-// logging cost even when a fence is stuck. An opaque process-local key lets
-// reports associate waits on the same fence without exposing its address.
-fn report_pending_timeout(n: u64) -> bool {
-    n != 0 && (n <= 16 || n.is_power_of_two())
-}
-
-fn fence_report_key(addr: u64) -> u64 {
-    use std::hash::BuildHasher;
-    static KEYS: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-    KEYS.get_or_init(std::hash::RandomState::new).hash_one(addr)
-}
-
-#[cfg(test)]
-#[test]
-fn pending_fence_timeout_reports_startup_and_bounds_later_reports() {
-    assert!(!report_pending_timeout(0));
-    assert!((1..=16).all(report_pending_timeout));
-    assert!(!report_pending_timeout(17));
-    assert!(report_pending_timeout(32));
-    assert!(!report_pending_timeout(33));
-    assert!(report_pending_timeout(64));
-    assert_eq!(fence_report_key(123), fence_report_key(123));
-}
-
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -352,18 +327,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
         if !woken {
-            let n = TIMEOUTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            if report_pending_timeout(n) {
-                tracing::info!(
-                    timeout_number = n,
-                    fence = fence_report_key(addr),
-                    expected,
-                    observed,
-                    mode,
-                    safety_net_ms = FENCE_WAIT_TIMEOUT_MS,
-                    "hook: title fence still pending after address wait"
-                );
-            }
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

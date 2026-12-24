@@ -15866,23 +15866,22 @@ impl State {
     /// records `stride` bytes apart in the validated title range, and an
     /// optional count. The GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. Reports why a command could not run on the host.
+    /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
         rr_frame: u64,
-    ) -> Result<(), crate::indirect::Failure> {
-        use crate::indirect::Failure;
+    ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return Err(Failure::SkippedPipeline);
+            return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return Err(Failure::BuilderPipeline);
+            return false;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -15890,7 +15889,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return Ok(());
+            return true;
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -15907,7 +15906,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
-            return Err(Failure::PipelineUnavailable);
+            return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -15943,7 +15942,7 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return Err(Failure::PipelineMismatch);
+            return false;
         }
         if kind == DISPATCH && p.indirect.hair_resolve {
             self.note_hair_tables();
@@ -15951,7 +15950,7 @@ impl State {
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
-            return Err(Failure::ArgumentsUnavailable);
+            return false;
         };
         let counter = match count {
             Some(at) => match self.memo.take_indirect(&mut self.indirect_count_pin, at, 4, Asker::Indirect) {
@@ -15961,7 +15960,7 @@ impl State {
                         self.indirect_args_pin = Some(pin);
                     }
                     setup_failed("count outside title buffers");
-                    return Err(Failure::CountUnavailable);
+                    return false;
                 }
             },
             None => None,
@@ -15996,8 +15995,7 @@ impl State {
         args: &Arc<crate::shadow::Shadow>,
         counter: Option<(&Arc<crate::shadow::Shadow>, u64)>,
         rr_frame: u64,
-    ) -> Result<(), crate::indirect::Failure> {
-        use crate::indirect::Failure;
+    ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -16022,7 +16020,7 @@ impl State {
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
-            return Err(Failure::UnalignedHostOffset);
+            return false;
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -16044,19 +16042,8 @@ impl State {
             // Use the existing direct path, including record_check in diagnostics.
             exempt = Some(crate::indirect::Bound::Screen);
         }
-        // A required split must never fall through to an unbounded original
-        // dispatch when creating its host signature fails. The original
-        // record may exceed the per-axis D3D12 limit.
-        let parts = match crate::indirect::require_split_signature(
-            based.filter(|_| exempt.is_none()),
-            || has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32),
-        ) {
-            Ok(parts) => parts,
-            Err(reason) => {
-                setup_failed("no host signature for required split");
-                return Err(reason);
-            }
-        };
+        let parts = based
+            .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let writes_buffers = p.indirect.writes_buffers;
         let guard = parts.is_none() && kind == DISPATCH && max != 0
             && crate::indirect::guard_enabled()
@@ -16149,7 +16136,7 @@ impl State {
             };
             let Some((clamped, at, exec_kind, exec_stride)) = resolved else {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return Err(Failure::ClampUnavailable);
+                return false;
             };
             if guard {
                 static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -16177,7 +16164,7 @@ impl State {
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             setup_failed("no host signature");
-            return Err(Failure::HostSignatureUnavailable);
+            return false;
         }
         // Whether the card will find anything to do in it, from what it runs. A pipeline of its
         // own, so ahead of the title's.
@@ -16204,7 +16191,7 @@ impl State {
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
             let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
                 setup_failed("no host signature");
-                return Err(Failure::HostSignatureUnavailable);
+                return false;
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
@@ -16228,7 +16215,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Bind);
             }
             why("prepare failed");
-            return Err(Failure::BindUnavailable);
+            return false;
         }
         if let Some((current, previous)) = sample {
             if previous == Some(current) {
@@ -16349,7 +16336,7 @@ impl State {
         } else {
             inc_drawn();
         }
-        Ok(())
+        true
     }
 }
 
