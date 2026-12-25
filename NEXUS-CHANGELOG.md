@@ -15,6 +15,6 @@ Integración selectiva del trabajo de [ClemEsBot1 y colaboradores](https://git.g
 | `crates/larp-gpu/src/texevents.rs` | Contabilización de presión de texturas por evento, incluida cancelación y descarte. |
 | `crates/larp-gpu/src/host/cardwait.rs` | Diagnóstico de listas vacías agrupadas; no modifica el orden de fences. |
 
-17 pruebas de regresión añadidas. El árbol publicado fue comprobado; estas pruebas no se han ejecutado en Windows. El launcher y las fuentes de shaders son idénticos a la base 0.9.2. No se promete una mejora cuantitativa hasta validar la candidata en partida.
+17 pruebas de regresión añadidas. El árbol publicado fue comprobado; estas pruebas no se han ejecutado en Windows. El launcher y las fuentes de shaders son idénticos a la base 0.9.2. La compilación y el lanzamiento en Windows se verificaron posteriormente. La prueba exploratoria mostró mayor frecuencia de congelamientos largos; la revisión sigue siendo experimental y no es una mejora validada. Véase [resultados](BENCHMARKS.md#resultados-de-la-revisión-candidata).
 
 Las revisiones anteriores se mantienen en el historial Git. El [changelog original](CHANGELOG.md) se conserva íntegro.

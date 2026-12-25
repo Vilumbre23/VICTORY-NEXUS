@@ -34,7 +34,26 @@ El presupuesto de VRAM informado en la sesión B era 11.340 MiB. No se registrar
 
 | Revisión | Compilación Windows | Sesión A/B controlada | FPS | Hitches |
 |---|---|---|---|---|
-| 1cfdce8 | Pendiente | Pendiente | Sin datos | Sin datos |
+| 1cfdce8 | Compilación y lanzamiento verificados | Pendiente | 21,3 FPS en alta carga | Señal de regresión en intervalos largos |
+
+Comparación exploratoria del 24/12/2026. Se utilizaron el mismo equipo, perfil de salida 1080p, escalado de calidad y FG 4×. No se reprodujo la misma ruta ni duración; el ajuste guardado de Reflex también difirió, aunque Streamline informó modo On en ambas sesiones. La ventana analizada abarca desde la primera creación de la función DLSS hasta el comienzo del cierre del título, incluyendo la entrada al mundo; no equivale a una ruta controlada de juego activo.
+
+| Indicador | Base, sesión B | Candidata, sesión C |
+|---|---:|---:|
+| Duración de ventana (min) | 21,30 | 12,79 |
+| FPS base, mediana ≥5.000 draws/frame | 21,8 (97 ventanas) | 21,3 (112 ventanas) |
+| FPS base, mediana ≥7.500 draws/frame | 21,5 (9 ventanas) | 20,5 (61 ventanas) |
+| Intervalos ≥100 ms (cantidad; por minuto) | 53; 2,49 | 35; 2,74 |
+| Intervalos ≥250 ms (cantidad; por minuto) | 4; 0,19 | 12; 0,94 |
+| Intervalos ≥500 ms (cantidad; por minuto) | 2; 0,094 | 7; 0,547 |
+| Intervalos ≥1000 ms | 1 | 2 |
+| Peor intervalo | 1885,2 ms | 1927,9 ms |
+| VRAM máxima registrada | 7758 MiB | 7652 MiB |
+| RAM física libre mínima (resumen de memoria gráfica) | 541 MiB | 5716 MiB |
+
+La frecuencia de intervalos ≥500 ms aumentó unas 5,8 veces en esta muestra; el número de eventos es pequeño y las condiciones no están igualadas. Los dos mayores intervalos de C se produjeron cerca del final, con tiempos bajos de preparación y presentación y sin compilaciones pendientes. El diagnóstico de congelamiento indicó una espera en la fase DiskRead de 903 ms; eso no demuestra por sí solo la latencia física del dispositivo ni que esa espera explique todo el intervalo. El conjunto residente también cayó de 11549 a 2626 MiB mientras el compromiso subió de 20281 a 20506 MiB, compatible con un recorte de residencia, sin causa confirmada. No se atribuye la regresión a una modificación individual sin una prueba de aislamiento.
+
+La prueba con Reflex Boost carece aún de registro final analizado. La candidata se conserva como revisión experimental, no como versión recomendada o mejora de rendimiento confirmada. Próximo paso: aislar la planificación de almacenamiento y recuperación de memoria respecto de la base, y verificar cada cambio con datos comparables.
 
 ## 3. Qué hardware puede rendir mejor o peor
 

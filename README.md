@@ -16,7 +16,7 @@ Este es un fork independiente de código libre, no un producto oficial ni una nu
 | Candidata técnica | [`1cfdce8`](https://github.com/Vilumbre23/VICTORY-NEXUS/commit/1cfdce8eb64ab577fd12169b86d0feb7df68c230) |
 | Rama de pruebas | [`nexus-playtest`](https://github.com/Vilumbre23/VICTORY-NEXUS/tree/nexus-playtest) |
 | Reparaciones integradas | 6 módulos; 17 pruebas de regresión añadidas |
-| Validación | Código publicado y revisado; compilación Windows y partida comparativa pendientes |
+| Validación | Compilación y lanzamiento Windows verificados; señal de regresión en congelamientos largos. A/B controlada pendiente |
 
 La rama `main` presenta la documentación del proyecto y la misma base técnica de la candidata. La rama de pruebas mantiene la revisión fija para que las mediciones sean reproducibles.
 
@@ -47,7 +47,7 @@ Carga de mundo 3D con streaming, denominada **Nexus-W1** en los informes. Medici
 | Memoria física disponible mínima | 663 MiB | 541 MiB |
 | VRAM máxima observada | 7.256 MiB | 7.758 MiB |
 
-Las rutas y duración de las sesiones no fueron idénticas. Estos datos documentan las causas a investigar, no una comparación A/B controlada. La candidata aún no tiene resultados medidos.
+Las rutas y duración de las sesiones no fueron idénticas. Estos datos documentan las causas a investigar, no una comparación A/B controlada. Una prueba exploratoria de la candidata registró 7 intervalos ≥500 ms en 12,79 min desde la entrada al mundo, frente a 2 en 21,30 min de la sesión B. No se considera una mejora validada; consultar el [análisis](BENCHMARKS.md#resultados-de-la-revisión-candidata).
 
 **Meta inicial:** 30 FPS base sostenidos a 1080p, con tiempos de cuadro cercanos a 33,33 ms y menos eventos de 100 ms. **Meta ampliada:** 60 FPS base (16,67 ms) donde el hardware y la complejidad de la escena lo permitan. No confundir cuadros generados con cuadros renderizados.
 
