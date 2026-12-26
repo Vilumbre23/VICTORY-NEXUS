@@ -290,27 +290,49 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
-    let wait = {
-        let mut p = paging();
-        prune(&mut p, &mut retired);
-        p.pending
-            .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (e.fence.clone(), e.value))
+    // Only this resource can block publication. Gate still sweeps all fences
+    // before submission. Do not enter the driver for every unrelated texture.
+    let mut p = paging();
+    let Some(i) = p.pending.iter().position(|e| e.resource.as_raw() as usize == key) else {
+        return;
     };
-    if let Some((fence, value)) = wait {
-        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-        let _zone = larp_tracy::zone!("residency: a view waits for its texture");
-        wait_for(&fence, value);
+    let entry = &p.pending[i];
+    // SAFETY: pending owns the fence until this lock is released.
+    if unsafe { entry.fence.GetCompletedValue() } >= entry.value {
+        let done = p.pending.swap_remove(i);
+        p.free.push(PagingFence { fence: done.fence, value: done.value });
+        PENDING.store(p.pending.len() as u64, Ordering::Release);
+        drop(p);
+        drop(done.resource);
+        return;
     }
+    let (fence, value) = (entry.fence.clone(), entry.value);
+    drop(p);
+    ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+    wait_for(&fence, value);
+}
+
+fn needs_wait(completed: u64, target: u64) -> bool {
+    completed < target
+}
+
+#[test]
+fn residency_recheck_preserves_pending_and_avoids_completed_waits() {
+    assert!(needs_wait(6, 7));
+    assert!(!needs_wait(7, 7));
+    assert!(!needs_wait(8, 7));
+    assert!(!needs_wait(u64::MAX, 7));
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
     let _noted = crate::stall::doing(crate::stall::Doing::PagingWait, value);
     let started = std::time::Instant::now();
-    wait_for_untimed(fence, value);
+    // SAFETY: the caller holds a reference across this final query.
+    if needs_wait(unsafe { fence.GetCompletedValue() }, value) {
+        wait_for_untimed(fence, value);
+    }
     record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);
 }
 

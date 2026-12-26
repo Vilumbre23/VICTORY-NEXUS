@@ -3535,12 +3535,17 @@ fn promote_pending_under(
     }
     if pending.len() >= 16 {
         // Pending holds the pointers live. Rank duplicates by their first slot.
-        let mut ranks = crate::host::FastMap::default();
+        // Reuse the index and empty slots, never the previous recording owners.
+        type PromotionScratch = (crate::host::FastMap<usize, usize>, Vec<Option<Arc<Recording>>>);
+        thread_local! {
+            static PROMOTION: std::cell::Cell<PromotionScratch> = std::cell::Cell::new(Default::default());
+        }
+        let (mut ranks, mut slots) = PROMOTION.take();
         ranks.reserve(pending.len());
         for (rank, rec) in pending.iter().enumerate() {
             ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
         }
-        let mut slots = vec![None; pending.len()];
+        slots.resize_with(pending.len(), || None);
         let mut ready = held(queue);
         for _ in 0..ready.queue.len() {
             let rec = ready.queue.pop_front().unwrap();
@@ -3559,7 +3564,14 @@ fn promote_pending_under(
             ready.queue.push_front(rec);
             remaining += 1;
         }
-        return (first, wake(&ready, remaining));
+        let count = wake(&ready, remaining);
+        drop(ready);
+        if ranks.capacity() <= 4096 && slots.capacity() <= 4096 {
+            ranks.clear();
+            slots.clear();
+            PROMOTION.set((ranks, slots));
+        }
+        return (first, count);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
