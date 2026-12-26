@@ -279,6 +279,18 @@ struct Prefix {
 }
 
 impl Prefix {
+    fn clear(&mut self) {
+        self.written.clear();
+        self.by_copy.clear();
+        self.read.clear();
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.written.capacity().saturating_mul(size_of::<(usize, usize)>())
+            .saturating_add(self.by_copy.capacity().saturating_mul(size_of::<(usize, usize, usize)>()))
+            .saturating_add(self.read.capacity().saturating_mul(size_of::<(usize, usize)>()))
+    }
+
     fn take(&mut self, summaries: &[Summary], need_reads: bool) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
@@ -355,6 +367,7 @@ struct PlanScratch {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     summaries: Vec<Summary>,
+    prefix: Prefix,
 }
 
 impl PlanScratch {
@@ -365,7 +378,8 @@ impl PlanScratch {
         self.by_copy.reuse();
         // The nested allocations share one retention budget. No host
         // leases or texture references survive planning.
-        let mut bytes = self.summaries.capacity() * size_of::<Summary>();
+        let mut bytes = self.summaries.capacity().saturating_mul(size_of::<Summary>())
+            .saturating_add(self.prefix.capacity_bytes());
         for s in &mut self.summaries {
             bytes += s.reads.capacity() * size_of::<(usize, usize, usize, u8)>()
                 + s.writes.capacity() * size_of::<(usize, usize, usize)>()
@@ -378,6 +392,9 @@ impl PlanScratch {
         }
         if bytes > super::KEEP_BYTES {
             self.summaries = Vec::new();
+            self.prefix = Prefix::default();
+        } else {
+            self.prefix.clear();
         }
     }
 }
@@ -429,7 +446,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
 }
 
 fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
-    let PlanScratch { seen, written, by_copy, summaries } = scratch;
+    let PlanScratch { seen, written, by_copy, summaries, prefix } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan {
@@ -463,7 +480,7 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(sums, parts(), threshold, || {
+    let cuts = cut_bounds_in(sums, parts(), threshold, prefix, || {
         crate::copyback::buffers::will_copy(&textures)
     });
     Plan {
@@ -486,12 +503,24 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     }
 }
 
+#[cfg(test)]
 fn cut_bounds_with(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
     will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
+    cut_bounds_in(sums, groups, threshold, &mut Prefix::default(), will_copy)
+}
+
+fn cut_bounds_in(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    prefix: &mut Prefix,
+    will_copy: impl FnOnce() -> bool,
+) -> Cuts {
+    prefix.clear();
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < threshold {
@@ -504,7 +533,6 @@ fn cut_bounds_with(
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
     let mut covered = 0;
     let last_title_write = sums.iter().rposition(|s| !s.title_writes.is_empty());
     let mut tries = 0;
@@ -518,7 +546,7 @@ fn cut_bounds_with(
         }
         prefix.take(&sums[covered..j], last_title_write.is_some_and(|i| i >= j));
         covered = j;
-        match rest_reason(&prefix, &sums[j..]) {
+        match rest_reason(prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
                 while remaining != 0 && weight >= total >> remaining {
@@ -998,6 +1026,25 @@ mod tests {
         assert!(!s.run && s.weight == 0);
         assert!(s.reads.is_empty() && s.writes.is_empty() && s.title_writes.is_empty());
         assert!(s.reads.capacity() > 0);
+    }
+
+    #[test]
+    fn prefix_storage_is_reused_without_carrying_previous_dependencies() {
+        let mut scratch = PlanScratch::default();
+        let mut lists = [128, 128].map(|weight| Summary { weight, ..Summary::default() });
+        lists[0].writes.push((0, 10, 20));
+        lists[1].reads.push((0, 12, 16, K_COPY));
+        assert_eq!(cut_bounds_in(&lists, 2, 256, &mut scratch.prefix, || false), Cuts::Fallback);
+        let capacity = scratch.prefix.capacity_bytes();
+        assert!(capacity > 0);
+        scratch.clear();
+        assert_eq!(scratch.prefix.capacity_bytes(), capacity);
+        assert!(scratch.prefix.written.is_empty() && scratch.prefix.by_copy.is_empty());
+        lists[0].writes.clear();
+        assert_eq!(cut_bounds_in(&lists, 2, 256, &mut scratch.prefix, || false), Cuts::Split(vec![0, 1, 2]));
+        scratch.prefix.written.reserve(super::super::KEEP_BYTES);
+        scratch.clear();
+        assert_eq!(scratch.prefix.capacity_bytes(), 0);
     }
 
     #[test]
