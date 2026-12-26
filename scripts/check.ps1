@@ -47,13 +47,14 @@ try {
             $env:TEMP = $env:TMP = (New-Item -Force -ItemType Directory -Path (Join-Path $repo 'target\test-temp')).FullName
         }
         Invoke-Check $cargo @('test','--locked','--lib','-p','larp-hle','dstorage::')
-        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-gpu','--','--test-threads=1','--nocapture')
+        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-gpu','--','--test-threads=1','--nocapture','--skip','rrraw::')
         Invoke-Check $cargo @(
             'test', '--locked', '--lib',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
             '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
+        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-gpu','rrraw::','--','--test-threads=1','--nocapture')
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 
         # The CLI build normally populates target/shader-replace. Skip only

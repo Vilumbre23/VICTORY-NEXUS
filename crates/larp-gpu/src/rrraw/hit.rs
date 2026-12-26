@@ -545,32 +545,6 @@ fn write<const N: usize>(
     offset: u64,
     words: [u32; N],
 ) {
-    // Headless software tests need the same ordered stamp writes even
-    // when the software driver cannot execute WriteBufferImmediate.
-    // Production checks support in timeline() before recording anything.
-    #[cfg(test)]
-    if std::env::var_os("NEXUS_TEST_WARP").is_some() {
-        thread_local! {
-            static UPLOADS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: the target and its command list belong to the same test device.
-        unsafe { target.GetDevice(&mut device).unwrap() };
-        let bytes = std::mem::size_of_val(&words) as u64;
-        let upload = make_buffer(&device.unwrap(), bytes, D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
-        // SAFETY: the upload holds exactly N words. The test thread keeps
-        // the copy source alive through the fixture's queue fence.
-        unsafe {
-            let mut dst = std::ptr::null_mut();
-            upload.Map(0, None, Some(&mut dst)).unwrap();
-            std::ptr::copy_nonoverlapping(words.as_ptr(), dst.cast::<u32>(), N);
-            upload.Unmap(0, None);
-            list.CopyBufferRegion(target, offset, &upload, 0, bytes);
-        }
-        UPLOADS.with(|u| u.borrow_mut().push(upload));
-        return;
-    }
     let address = unsafe { target.GetGPUVirtualAddress() } + offset;
     let writes: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; N] =
         std::array::from_fn(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
