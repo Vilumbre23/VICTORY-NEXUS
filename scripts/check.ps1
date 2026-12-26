@@ -118,6 +118,7 @@ try {
 } finally {
     Pop-Location
 }
-Write-Host "$Scope checks passed."
+
 
 if ($gpuFailures.Count) { throw "GPU checks failed in $($gpuFailures -join ', ')" }
+Write-Host "$Scope checks passed."

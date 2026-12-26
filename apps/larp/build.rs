@@ -81,15 +81,6 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
 }
 
 fn dxc() -> PathBuf {
-    // The shipped replacement digest list identifies this SDK. Newer
-    // hosted runners also install a newer compiler with different DXIL.
-    #[cfg(windows)]
-    if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        let pinned = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe");
-        if pinned.is_file() {
-            return pinned;
-        }
-    }
     if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
         return named.into();
     }

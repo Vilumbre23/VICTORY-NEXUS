@@ -35,5 +35,15 @@ jobs:
         run: node --test scripts/tests/issue-logs.test.mjs
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
+      - name: Select the release shader compiler
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'release-sdk'
+          nuget install Microsoft.Windows.SDK.CPP -Version 10.0.26100.7705 -Source https://api.nuget.org/v3/index.json -OutputDirectory $sdk -NonInteractive -DirectDownload
+          if ($LASTEXITCODE) { throw 'SDK installation failed' }
+          $compiler = Get-ChildItem -LiteralPath $sdk -Recurse -Filter dxc.exe | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+          if (!$compiler) { throw 'Release DXC unavailable' }
+          $env:DXC = $compiler.FullName
+          "DXC=$env:DXC" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $env:DXC --version
       - name: Check runtime and launcher
         run: .\scripts\check.ps1
