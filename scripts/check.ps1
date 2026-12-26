@@ -40,12 +40,31 @@ $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
 Push-Location -LiteralPath $repo
 try {
+    $gpuFailures = @()
     if ($Scope -ne 'Launcher') {
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            $env:NEXUS_TEST_WARP = '1'
+            $warpDir = Join-Path $env:RUNNER_TEMP 'nexus-reflections'
+            Invoke-Check 'nuget.exe' @('install','Microsoft.Direct3D.WARP','-Version','1.0.23','-Source','https://api.nuget.org/v3/index.json','-OutputDirectory',$warpDir,'-NonInteractive','-DirectDownload')
+            $warp = Get-ChildItem -LiteralPath $warpDir -Recurse -Filter d3d10warp.dll |
+                Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+            if (!$warp) { throw 'Missing x64 WARP test package' }
+            $env:NEXUS_CI_WARP_DLL = $warp.FullName
+            # Keep fixtures on the workspace drive, away from short-name TEMP aliases.
+            $env:TEMP = $env:TMP = (New-Item -Force -ItemType Directory -Path (Join-Path (Split-Path -Parent $repo) 'nexus-test-temp')).FullName
+        }
+        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-hle','dstorage::')
+        foreach ($selection in @('regular', 'reflections')) {
+            $filter = @('--','--test-threads=1','--nocapture','--skip','rrraw::')
+            if ($selection -eq 'reflections') { $filter = @('rrraw::','--','--test-threads=1','--nocapture') }
+            try { Invoke-Check $cargo (@('test','--locked','--lib','-p','larp-gpu') + $filter) }
+            catch { Write-Warning $_; $gpuFailures += $selection }
+        }
         Invoke-Check $cargo @(
             'test', '--locked', '--lib',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
+            '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 
@@ -105,4 +124,7 @@ try {
 } finally {
     Pop-Location
 }
+
+
+if ($gpuFailures.Count) { throw "GPU checks failed in $($gpuFailures -join ', ')" }
 Write-Host "$Scope checks passed."

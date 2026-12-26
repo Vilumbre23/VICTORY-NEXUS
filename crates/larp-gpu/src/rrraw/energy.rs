@@ -1390,7 +1390,30 @@ pub(super) mod tests {
     impl Fixture {
         pub fn new() -> Self {
             let mut device = None;
-            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap() };
+            if let Some(path) = std::env::var_os("NEXUS_CI_WARP_DLL") {
+                use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+                use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+                // Load the runner's pinned software rasterizer before creating DXGI.
+                // Keep one reference until the test process exits.
+                static LOAD: std::sync::Once = std::sync::Once::new();
+                LOAD.call_once(|| {
+                    assert!(std::path::Path::new(&path).is_absolute());
+                    let wide: Vec<_> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+                    // SAFETY: absolute, NUL-terminated package path supplied by CI.
+                    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+                    assert!(!module.is_null(), "WARP load: {}", std::io::Error::last_os_error());
+                    eprintln!("Reflection tests using {path:?}");
+                });
+                // SAFETY: the factory and adapter outlive device creation.
+                unsafe {
+                    let factory = CreateDXGIFactory1::<IDXGIFactory4>().unwrap();
+                    let adapter = factory.EnumWarpAdapter::<IDXGIAdapter>().unwrap();
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+                }
+            } else {
+                unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap() };
+            }
             Self::on_device(device.unwrap())
         }
 

@@ -4240,6 +4240,18 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    // Headless Windows runners expose only the software adapter. Unit
+    // tests may opt into it, subject to the normal feature checks. Never
+    // change adapter selection in the game or the shader preparation CLI.
+    #[cfg(test)]
+    if adapters.is_empty() && std::env::var_os("NEXUS_TEST_WARP").is_some() {
+        // SAFETY: retained factory and live adapter, as above.
+        unsafe {
+            let adapter = factory.EnumWarpAdapter::<IDXGIAdapter1>()?;
+            let desc = adapter.GetDesc1()?;
+            adapters.push((adapter, desc));
+        }
+    }
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
@@ -4393,11 +4405,19 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
 #[test]
 fn indirect_budget_rejects_removed_fences_before_landing() {
     let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
-    assert_eq!(landable(&line, [1, 5]), Some(0));
-    assert_eq!(landable(&line, [2, 4]), Some(2));
-    assert_eq!(landable(&line, [2, 5]), Some(4));
-    assert_eq!(landable(&line, [u64::MAX, 5]), None);
-    assert_eq!(landable(&line, [2, u64::MAX]), None);
+    assert_eq!(landable(line.iter().copied(), [1, 5]), Some(0));
+    assert_eq!(landable(line.iter().copied(), [2, 4]), Some(2));
+    assert_eq!(landable(line.iter().copied(), [2, 5]), Some(4));
+    assert_eq!(landable(line.iter().copied(), [u64::MAX, 5]), None);
+    assert_eq!(landable(line.iter().copied(), [2, u64::MAX]), None);
+    let visits = std::cell::Cell::new(0);
+    let seen = line.iter().copied().inspect(|_| visits.set(visits.get() + 1));
+    assert_eq!(landable(seen, [2, 4]), Some(2));
+    assert_eq!(visits.get(), 3, "never inspect flights beyond the first unfinished one");
+    visits.set(0);
+    let seen = line.iter().copied().inspect(|_| visits.set(visits.get() + 1));
+    assert_eq!(landable(seen, [u64::MAX, 5]), None);
+    assert_eq!(visits.get(), 0, "a removed device never lands anything");
 }
 
 #[cfg(test)]
@@ -10371,11 +10391,16 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
 /// A removed device reports MAX, which proves no flight is safe to recycle.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+fn landable(
+    line: impl IntoIterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Option<usize> {
     if completed.contains(&u64::MAX) {
         return None;
     }
-    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
+    // Look only at the completed prefix rather than allocating a fence
+    // snapshot for the entire queue while the submission lock needs LINE.
+    Some(line.into_iter().take_while(|f| f.is_none_or(|(q, f)| f <= completed[q])).count())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -12739,17 +12764,13 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                let fence_of = |item: &Late| match item {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                };
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let Some(n) = landable(&fences, completed) else {
+                let Some(n) = landable(line.line.iter().map(fence_of), completed) else {
                     // Never hold LINE during a driver query, a wait for the
                     // thread that reports, or logging.
                     drop(line);
@@ -12759,7 +12780,7 @@ fn relay_worker() {
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(line.line.first().and_then(fence_of).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -22380,6 +22401,8 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    dispatched: u64,
+    submissions: (u64, u64),
     card_copies: u64,
     card_barriers: u64,
     logged: std::time::Instant,
@@ -22413,6 +22436,8 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            dispatched: crate::draw::dispatched(),
+            submissions: submissions(),
             card_copies: inline_card_copies(),
             card_barriers: inline_card_barriers(),
             logged: now,
@@ -22589,9 +22614,14 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let interval_frames = self.frames;
-        let interval_draws = drawn - self.drawn;
-        let interval_card_copies = card_copies_now - self.card_copies;
-        let interval_card_barriers = card_barriers_now - self.card_barriers;
+        let dispatched = crate::draw::dispatched();
+        let submitted = submissions();
+        let interval_draws = drawn.saturating_sub(self.drawn);
+        let interval_dispatches = dispatched.saturating_sub(self.dispatched);
+        let interval_started = submitted.0.saturating_sub(self.submissions.0);
+        let interval_finished = submitted.1.saturating_sub(self.submissions.1);
+        let interval_card_copies = card_copies_now.saturating_sub(self.card_copies);
+        let interval_card_barriers = card_barriers_now.saturating_sub(self.card_barriers);
         let frames = f64::from(interval_frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
@@ -22599,9 +22629,11 @@ impl Meter {
         let card_copies = interval_card_copies as f64 / frames;
         let card_barriers = interval_card_barriers as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.dispatched, self.submissions) = (dispatched, submitted);
         (self.card_copies, self.card_barriers) = (card_copies_now, card_barriers_now);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
+        // CPU elapsed time, including relay retirement and synchronous
+        // submission waits. This is not GPU timestamp execution time.
+        let [cpu, gpu_wait] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         closing::line(frames);
@@ -22901,11 +22933,24 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let busy = gpu_percent.is_finite().then_some(gpu_percent);
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
+                sample_ms = elapsed.as_millis() as u64,
+                title_frames = interval_frames,
+                draws_total = interval_draws,
+                dispatches_total = interval_dispatches,
+                submissions_started = interval_started,
+                submissions_finished = interval_finished,
+                submissions_in_flight = submitted.0.saturating_sub(submitted.1),
+                gpu_queue_busy_percent = ?busy,
+                cpu_gpu_relay_wait_ms = gpu_wait,
+                inline_card_copies_total = interval_card_copies,
+                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu_wait:.1} ms \
+                 CPU waiting for GPU/relay; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; \
+                 {dispatches:.0} dispatches/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; \
-                 card_copies={card_copies:.1}/frame card_barriers={card_barriers:.1}/frame",
+                 inline_card_copies={card_copies:.1}/frame card_barriers={card_barriers:.1}/frame",
+                dispatches = interval_dispatches as f64 / frames,
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -23009,7 +23054,16 @@ impl Host {
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
-        let size @ [width, height] = [desc.Width as u32, desc.Height];
+        let width = u32::try_from(desc.Width).ok()?;
+        let height = desc.Height;
+        if width == 0 || height == 0 {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(width, height, "swap chain: ignoring an empty presentation extent");
+            }
+            return None;
+        }
+        let size = [width, height];
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

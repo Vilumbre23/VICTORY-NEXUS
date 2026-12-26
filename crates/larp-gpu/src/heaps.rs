@@ -351,6 +351,24 @@ const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
+// With marginal physical headroom, allow reuse of just one freshly
+// emptied upload heap until the next one-second sweep, never preallocate.
+static REUSE_UNTIL_SWEEP: AtomicBool = AtomicBool::new(false);
+
+fn short_reuse(limit: usize, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>) -> bool {
+    limit == 0 && !card_short(video)
+        && headroom.is_some_and(|(commit, free)| commit >= 3 << 30 && free >= 896 << 20)
+}
+
+#[test]
+fn upload_burst_reuse_respects_hard_pressure() {
+    assert!(short_reuse(0, Some((4 << 30, 950 << 20)), None));
+    assert!(!short_reuse(0, Some((4 << 30, 725 << 20)), None));
+    assert!(!short_reuse(0, None, None));
+    assert!(!short_reuse(0, Some((1 << 30, 950 << 20)), None));
+    assert!(!short_reuse(0, Some((4 << 30, 950 << 20)), Some([0,0,100,76])));
+}
+
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: AtomicBool = AtomicBool::new(false);
 /// The card is close to its budget. Kept apart from [`LOW_RAM`]: only this
@@ -478,6 +496,7 @@ pub(crate) fn second() {
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(give, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    REUSE_UNTIL_SWEEP.store(short_reuse(limit, headroom, video), Ordering::Relaxed);
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     CARD_SHORT.store(card_short(video), Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
@@ -888,6 +907,7 @@ fn return_piece<H>(
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
+    let limit = if limit == 0 && kind == Kind::Upload && REUSE_UNTIL_SWEEP.load(Ordering::Relaxed) { 1 } else { limit };
     // A frame can wait for this thread. Short of RAM a heap the release
     // thread has no room for stays, for the next buffers or the next sweep.
     let defer = !kind.on_card() && low_ram() && reaper().is_some();

@@ -143,12 +143,20 @@ struct Viewport {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Extent {
     pub top: u32,
     pub left: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Extent {
+    fn fits(self, width: u64, height: u32) -> bool {
+        self.width != 0 && self.height != 0
+            && u64::from(self.left) + u64::from(self.width) <= width
+            && u64::from(self.top) + u64::from(self.height) <= u64::from(height)
+    }
 }
 
 #[repr(C)]
@@ -1101,17 +1109,27 @@ pub(crate) struct Tag<'a> {
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
-    let resource = |t: &Tag| {
+    let resource = |t: &Tag, kind: u32| -> Option<Resource> {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
-        Resource {
+        let width = u32::try_from(desc.Width).ok()?;
+        if !t.extent.fits(desc.Width, desc.Height) {
+            static INVALID: AtomicU32 = AtomicU32::new(0);
+            let n = INVALID.fetch_add(1, Relaxed).wrapping_add(1);
+            if n == 1 || n.is_power_of_two() {
+                tracing::warn!(kind, extent = ?t.extent, width, height = desc.Height, n,
+                    "Streamline: invalid resource extent; refusing generation for this frame");
+            }
+            return None;
+        }
+        Some(Resource {
             base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
             kind: 0,
             native: t.texture.as_raw(),
             memory: std::ptr::null_mut(),
             view: std::ptr::null_mut(),
             state: t.state,
-            width: desc.Width as u32,
+            width,
             height: desc.Height,
             native_format: desc.Format.0 as u32,
             mip_levels: u32::from(desc.MipLevels),
@@ -1121,14 +1139,18 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             usage: 0,
             internal_flags: 0,
             reserved: 0,
-        }
+        })
     };
     let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        Some((resource(&depth, BUFFER_DEPTH), BUFFER_DEPTH, depth.extent)),
+        Some((resource(&vectors, BUFFER_MOTION_VECTORS), BUFFER_MOTION_VECTORS, vectors.extent)),
+        hudless.as_ref().map(|h| (resource(h, BUFFER_HUDLESS), BUFFER_HUDLESS, h.extent)),
+        distortion.as_ref().map(|d| (resource(d, BUFFER_DISTORTION), BUFFER_DISTORTION, d.extent)),
     ];
+    // Never give the SDK a partial set of this frame's inputs.
+    if inputs.iter().flatten().any(|(resource, _, _)| resource.is_none()) {
+        return false;
+    }
     let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
@@ -1140,7 +1162,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     for (r, kind, extent) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-            resource: r,
+            resource: r.as_mut().expect("validated resource extent"),
             kind: *kind,
             lifecycle: ONLY_VALID_NOW,
             extent: *extent,
@@ -1163,6 +1185,18 @@ pub(crate) struct DlssgFormats {
     depth: u32,
     hudless: u32,
     ui: u32,
+    // Expected final colour/backbuffer dimensions, part of the option key.
+    color_size: [u32; 2],
+}
+
+impl DlssgFormats {
+    pub(crate) fn with_color_size(mut self, size: [u32; 2]) -> Option<Self> {
+        if size.contains(&0) {
+            return None;
+        }
+        self.color_size = size;
+        Some(self)
+    }
 }
 
 pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, depth: DXGI_FORMAT) -> DlssgFormats {
@@ -1198,6 +1232,7 @@ pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, dep
         depth: depth.0 as u32,
         hudless: color.0 as u32,
         ui: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+        color_size: [0; 2],
     }
 }
 
@@ -1246,6 +1281,9 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
     let (last_key, last_formats) = *given();
     let formats = formats.or(last_formats)
         .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
+    if on && formats.color_size.contains(&0) {
+        return None;
+    }
     if last_key == key && last_formats == Some(formats) {
         return Some(effective);
     }
@@ -1262,8 +1300,8 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             num_back_buffers: 0,
             mvec_depth_width: 0,
             mvec_depth_height: 0,
-            color_width: 0,
-            color_height: 0,
+            color_width: formats.color_size[0],
+            color_height: formats.color_size[1],
             color_buffer_format: formats.color,
             mvec_buffer_format: formats.mvec,
             depth_buffer_format: formats.depth,
@@ -1431,6 +1469,30 @@ mod tests {
             assert_eq!(formats.mvec, DXGI_FORMAT_R32G32_FLOAT.0 as u32);
             assert_eq!(formats.depth, typed.0 as u32);
         }
+    }
+
+    #[test]
+    fn extent_must_be_nonzero_and_inside_the_texture() {
+        use super::Extent;
+        let full = Extent { width: 1920, height: 1080, ..Default::default() };
+        assert!(full.fits(1920, 1080));
+        assert!(!full.fits(1919, 1080));
+        assert!(!Extent::default().fits(1920, 1080));
+        assert!(!Extent { left: u32::MAX, width: 1, height: 1, top: 0 }.fits(u64::from(u32::MAX), 1080));
+        assert!(!Extent { top: u32::MAX, width: 1, height: 1, left: 0 }.fits(1920, u32::MAX));
+        assert!(Extent { left: 10, top: 20, width: 100, height: 100 }.fits(1920, 1080));
+    }
+
+    #[test]
+    fn dlssg_color_dimensions_participate_in_option_identity() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let formats = super::normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0));
+        assert!(formats.with_color_size([0, 1080]).is_none());
+        assert!(formats.with_color_size([1920, 0]).is_none());
+        let a = formats.with_color_size([1920, 1080]).unwrap();
+        assert_eq!(a.color_size, [1920, 1080]);
+        assert_eq!(Some(a), formats.with_color_size([1920, 1080]));
+        assert_ne!(Some(a), formats.with_color_size([2560, 1440]));
     }
 
     #[test]

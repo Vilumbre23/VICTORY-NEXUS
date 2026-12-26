@@ -29,7 +29,9 @@ thread_local! {
 }
 
 struct Deferred {
-    /// Wait for this submission, including its copy-back, to finish.
+    /// The real last submission that can hold the unlinked objects.
+    safe_after: u64,
+    /// Optional additional reuse lag during normal memory conditions.
     tag: u64,
     objects: Vec<Retired>,
 }
@@ -78,10 +80,16 @@ pub(super) fn sweep() {
     if objects.is_empty() {
         return;
     }
-    let tag = super::started().saturating_add(lag());
+    let safe_after = super::started();
+    let tag = safe_after.saturating_add(lag());
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    pending.push_back(Deferred { tag, objects });
+    pending.push_back(Deferred { safe_after, tag, objects });
     HAS_PENDING.store(true, Release);
+}
+
+fn due(safe_after: u64, tag: u64, finished: u64, memory_pressure: bool) -> bool {
+    // Pressure can waive the artificial lag, never GPU completion.
+    finished >= safe_after && (memory_pressure || finished >= tag)
 }
 
 /// Take fence-complete batches under the lock and release them outside it.
@@ -89,11 +97,14 @@ pub(super) fn bury(finished: u64) {
     if !HAS_PENDING.load(Acquire) {
         return;
     }
+    // Use the layer's existing RAM-relief signal, not a new memory limit.
+    // Both tags are monotonic under the submission lock.
+    let memory_pressure = crate::ram::giving();
     let due = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         let count = pending
             .iter()
-            .take_while(|batch| batch.tag <= finished)
+            .take_while(|batch| due(batch.safe_after, batch.tag, finished, memory_pressure))
             .count();
         let due: Vec<_> = pending.drain(..count).collect();
         HAS_PENDING.store(!pending.is_empty(), Release);
@@ -105,6 +116,15 @@ pub(super) fn bury(finished: u64) {
 #[cfg(test)]
 mod idle_sweep_tests {
     use super::*;
+
+    #[test]
+    fn low_ram_waives_only_the_optional_lag_after_the_last_real_fence() {
+        assert!(!due(100, 164, 99, true));
+        assert!(!due(100, 164, 100, false));
+        assert!(due(100, 164, 100, true));
+        assert!(due(100, 164, 164, false));
+        assert!(due(u64::MAX, u64::MAX, u64::MAX, true));
+    }
 
     #[test]
     fn one_capture_keeps_every_window_alive_until_burial() {

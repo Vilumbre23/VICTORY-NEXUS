@@ -3535,12 +3535,17 @@ fn promote_pending_under(
     }
     if pending.len() >= 16 {
         // Pending holds the pointers live. Rank duplicates by their first slot.
-        let mut ranks = crate::host::FastMap::default();
+        // Reuse the index and empty slots, never the previous recording owners.
+        type PromotionScratch = (crate::host::FastMap<usize, usize>, Vec<Option<Arc<Recording>>>);
+        thread_local! {
+            static PROMOTION: std::cell::Cell<PromotionScratch> = std::cell::Cell::new(Default::default());
+        }
+        let (mut ranks, mut slots) = PROMOTION.take();
         ranks.reserve(pending.len());
         for (rank, rec) in pending.iter().enumerate() {
             ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
         }
-        let mut slots = vec![None; pending.len()];
+        slots.resize_with(pending.len(), || None);
         let mut ready = held(queue);
         for _ in 0..ready.queue.len() {
             let rec = ready.queue.pop_front().unwrap();
@@ -3559,7 +3564,14 @@ fn promote_pending_under(
             ready.queue.push_front(rec);
             remaining += 1;
         }
-        return (first, wake(&ready, remaining));
+        let count = wake(&ready, remaining);
+        drop(ready);
+        if ranks.capacity() <= 4096 && slots.capacity() <= 4096 {
+            ranks.clear();
+            slots.clear();
+            PROMOTION.set((ranks, slots));
+        }
+        return (first, count);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -3604,18 +3616,50 @@ fn claim_pending(
     {
         return ready.remove(pos);
     }
+    // If the lightest has already been taken, a large submission used to
+    // scan READY repeatedly for every remaining candidate, under its lock.
+    // Index the live queue once only in this expensive fallback. Preserve the
+    // first slot for duplicate pointers and the first pending entry on a tie.
+    let indexed = pending.len() >= 16 && ready.len() >= 16;
+    if indexed && !smallest
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, &pending[0]))
+    {
+        return ready.remove(pos);
+    }
+    // Reuse only the backing allocation. Positions are valid for one
+    // locked snapshot and must never survive a removal or a worker steal.
+    thread_local! {
+        static SCRATCH: std::cell::Cell<crate::host::FastMap<usize, usize>> =
+            std::cell::Cell::new(crate::host::FastMap::default());
+    }
+    let mut positions = if indexed { SCRATCH.take() } else { crate::host::FastMap::default() };
+    if indexed {
+        positions.reserve(ready.len());
+        for (pos, rec) in ready.iter().enumerate() {
+            positions.entry(Arc::as_ptr(rec) as usize).or_insert(pos);
+        }
+    }
     let mut best = None;
     for rec in pending {
         let size = if smallest { rec.remaining_work() } else { 0 };
         if best.is_some_and(|(_, weight)| size >= weight) {
             continue;
         }
-        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+        let pos = if indexed {
+            positions.get(&(Arc::as_ptr(rec) as usize)).copied()
+        } else {
+            ready.iter().position(|r| Arc::ptr_eq(r, rec))
+        };
+        if let Some(pos) = pos {
             best = Some((pos, size));
             if size == 0 {
                 break;
             }
         }
+    }
+    if indexed && positions.capacity() <= 4096 {
+        positions.clear();
+        SCRATCH.set(positions);
     }
     ready.remove(best?.0)
 }
@@ -6398,6 +6442,34 @@ mod scheduler_tests {
             while claim_pending(ready, &pending, true, 0, 0).is_some() {}
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
+        }
+    }
+
+    #[test]
+    fn large_claim_preserves_ties_and_ignores_already_taken_recordings() {
+        let missing = job(true);
+        missing.handed_words.store(1, Release);
+        let jobs: Vec<_> = (0..24).map(|i| {
+            let r = job(true);
+            r.handed_words.store(if i < 2 { 10 } else { 100 + i }, Release);
+            r
+        }).collect();
+        let unrelated = job(false);
+        let mut pending = vec![missing.clone()];
+        pending.extend(jobs.iter().cloned());
+        pending.push(jobs[0].clone());
+        for smallest in [false, true] {
+            let mut ready: VecDeque<_> = jobs.iter().rev().cloned().collect();
+            ready.push_front(unrelated.clone());
+            let mut expected = ready.clone();
+            for first in [&jobs[0], &jobs[1]] {
+                let pos = expected.iter().position(|r| Arc::ptr_eq(r, first)).unwrap();
+                expected.remove(pos);
+                let claimed = claim_pending(&mut ready, &pending, smallest, 6, 6).unwrap();
+                assert!(Arc::ptr_eq(&claimed, first));
+                assert_eq!(ready.len(), expected.len());
+                assert!(ready.iter().zip(&expected).all(|(got, want)| Arc::ptr_eq(got, want)));
+            }
         }
     }
 

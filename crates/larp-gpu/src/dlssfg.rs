@@ -2408,6 +2408,13 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+// A reset, a focus loss or a multiplier change can make the preceding
+// present ineligible for stuck-generator recovery. Do not mistake an
+// ineligible sample for a failure or use it as proof of recovery.
+fn stuck_evidence(focused: bool, continuous: bool, presented: u32) -> Option<bool> {
+    (focused && continuous).then_some(presented >= 2)
+}
+
 // A reset can discard the preceding present without invalidating the
 // enabled feature. Only the SDK status determines its reserve.
 fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
@@ -2582,6 +2589,9 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    if size.contains(&0) || window.contains(&0) || inputs.render.contains(&0) || inputs.vectors_size.contains(&0) {
+        return failed(&mut earlier, "invalid_extent");
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -2613,7 +2623,10 @@ fn streamline_frame(
     // Both the copied and stretched HUD-less pictures use the swap-chain
     // format. The copy descriptions are ordered depth, then motion vectors.
     let [depth, vectors] = &inputs.copies.made_for;
-    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let Some(formats) = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format)
+        .with_color_size(window) else {
+        return failed(&mut earlier, "invalid_color_extent");
+    };
     let at = Instant::now();
     let mut usual = None;
     let previous = earlier.as_ref().filter(|old| {
@@ -2912,13 +2925,14 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    let evidence = stuck_evidence(focused, continuous, presented);
+    if focus_regained || evidence == Some(true) {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
-    } else if !focused {
-        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
-        // never burn retry attempts while unfocused.
+    } else if evidence.is_none() {
+        // A loading/reset/transition interval is not proof that FG got
+        // stuck. Require a new consecutive run of eligible samples.
         STUCK.store(0, Relaxed);
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
@@ -3485,6 +3499,15 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn stuck_detection_only_uses_continuous_focused_presents() {
+        assert_eq!(super::stuck_evidence(true, true, 1), Some(false));
+        assert_eq!(super::stuck_evidence(true, true, 3), Some(true));
+        assert_eq!(super::stuck_evidence(true, false, 1), None);
+        assert_eq!(super::stuck_evidence(true, false, 3), None);
+        assert_eq!(super::stuck_evidence(false, true, 1), None);
     }
 
     #[test]

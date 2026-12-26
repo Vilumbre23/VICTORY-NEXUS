@@ -297,6 +297,21 @@ impl Pacer {
         self.wait = REST;
     }
 
+    /// A gap can occur while producing a frame or inside the blocking
+    /// present itself. In either case no samples from the old scene may
+    /// influence the next scene's pacing.
+    fn reset_scene(&mut self) {
+        self.stop();
+        self.anchor = None;
+        self.target = None;
+        self.went = None;
+        self.came = None;
+        self.natural.clear();
+        self.between.clear();
+        self.since_spike = u32::MAX;
+        self.reset_adaptation();
+    }
+
     /// Periodically check whether the title still keeps its own cap.
     fn unheld(&mut self, title_us: u32) {
         self.since_look = self.since_look.saturating_add(1);
@@ -480,14 +495,7 @@ impl Pacer {
         if since > HITCH_US {
             // A loading gap ends the scene even while learning. Forget both
             // clocks so release anchors the next full window of fresh gaps.
-            self.stop();
-            self.anchor = None;
-            self.went = None;
-            self.came = None;
-            self.natural.clear();
-            self.between.clear();
-            self.since_spike = u32::MAX;
-            self.reset_adaptation();
+            self.reset_scene();
             return None;
         }
         let between = self
@@ -538,7 +546,12 @@ impl Pacer {
     pub(super) fn released(&mut self, now: Instant) {
         if let Some(went) = self.went.replace(now) {
             let gap = now.saturating_duration_since(went).as_micros() as u64;
-            if gap <= HITCH_US {
+            if gap > HITCH_US {
+                // The present itself may have blocked after a normal
+                // arrival. Re-anchor here rather than keeping its old cap.
+                self.reset_scene();
+                self.went = Some(now);
+            } else {
                 if self.gaps.len() == GAPS {
                     self.gaps.pop_front();
                 }
@@ -613,6 +626,30 @@ mod tests {
     #[test]
     fn loading_gap_cannot_engage_from_stale_learning_samples() {
         cross_loading_gap(false);
+    }
+
+    #[test]
+    fn blocking_present_gap_drops_old_pacing_samples_and_starts_fresh() {
+        let mut pacer = Pacer::default();
+        let mut now = Instant::now();
+        let us = Duration::from_micros;
+        pacer.released(now);
+        for _ in 0..GAPS + 6 {
+            now += us(60_000);
+            pacer.arrived(now, 16_667);
+            pacer.released(now);
+        }
+        assert!(pacer.holding());
+        now += us(20_000);
+        pacer.arrived(now, 16_667);
+        // No long arrival gap: the actual release happens much later.
+        now += us(HITCH_US + 1);
+        pacer.released(now);
+        assert!(!pacer.holding());
+        assert_eq!(pacer.anchor, Some(now));
+        assert_eq!(pacer.went, Some(now));
+        assert!(pacer.gaps.is_empty() && pacer.natural.is_empty() && pacer.recent.is_empty());
+        assert_eq!(pacer.arrived(now + us(20_000), 16_667), None);
     }
 
     #[test]

@@ -1123,6 +1123,8 @@ fn other_crashes_keep_their_own_explanation() {
 #[test]
 fn the_refusal_is_read_as_the_runtime_writes_it() {
     let source = include_str!("../../../../crates/larp-hle/src/modules/xmem.rs");
+    // include_str! preserves CRLF on Windows checkouts. Keep the field order check exact.
+    let source = source.replace("\r\n", "\n");
     let from = source.find("                size,\n                kind = format_args!(\"{kind:#x}\"),\n                flags = format_args!(\"{flags:#x}\"),\n                constrained,\n                error,\n                \"XMemVirtualAlloc: failed\"");
     assert!(from.is_some());
     assert!(source.contains("const ADDRESS_32BIT: u64 = 4;"));

@@ -132,8 +132,12 @@ fn bindings<'a>(
     words[16] = projection[2][2].to_bits();
     words[17..19].copy_from_slice(&jitter.map(f32::to_bits));
     words[19] = trace.view.frame as u32;
-    if unsafe { trace.stamp.GetDesc() }.Width == super::hit::BOOT_STAMP_BYTES {
-        words[2] |= 1 << 31;
+    // Both routes read the first five words. Only the larger boot stamp
+    // carries the three camera axes consumed by the optional comparison.
+    match unsafe { trace.stamp.GetDesc() }.Width {
+        super::hit::BOOT_STAMP_BYTES => words[2] |= 1 << 31,
+        20 => {}
+        _ => return Err("unexpected raw reflection stamp size"),
     }
     Ok((reads, writes, words))
 }
@@ -193,10 +197,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
         bool frame_matches = boot_trace
             ? tile_stamp.Load(0) == present_frame && tile_stamp.Load(16) == present_frame
             : tile_stamp.Load(0) == frame && present_frame == frame && tile_stamp.Load(16) == frame;
-        bool camera_matches = !boot_trace || (
+        // SM5 boolean operators do not promise short-circuit evaluation.
+        // Never issue camera reads against the normal five-word stamp.
+        bool camera_matches = true;
+        [branch] if (boot_trace) {
+            camera_matches = (
             all(abs(asfloat(tile_stamp.Load3(20)) - right) < 0.015)
             && all(abs(asfloat(tile_stamp.Load3(36)) - up) < 0.015)
             && all(abs(asfloat(tile_stamp.Load3(52)) - back) < 0.015));
+        }
         valid_stamp = uint(tile_stamp.Load(4) == 1u && frame_matches && camera_matches
             && all(abs(asfloat(tile_stamp.Load2(8)) - jitter) < 0.015));
         if (all(gid.xy == 0u)) stamp_mismatch[0] = 1u - valid_stamp;
@@ -549,9 +558,12 @@ mod tests {
 
     #[test]
     fn rrraw_distance_accepts_interleaved_notes_for_both_consuming_frames() {
+        eprintln!("interleaved reflection test / device");
         let mut f = Fixture::new();
+        eprintln!("interleaved reflection test / pipeline");
         let pass = f.pass(ROOT, "", SOURCE);
         let render = [1, 1];
+        eprintln!("interleaved reflection test / textures");
         let mut fixture = DistanceFixture::new(
             &mut f,
             render,
@@ -560,6 +572,7 @@ mod tests {
             &[0x80000000],
             &[[0, 0, 0x3c00, 0]],
         );
+        eprintln!("interleaved reflection test / timeline");
         let timeline = timeline_fixture(&f.device);
         let alloc: ID3D12CommandAllocator = unsafe {
             f.device
@@ -591,6 +604,7 @@ mod tests {
             .unwrap()
         };
         present_on(&list2(&f.list).unwrap(), &timeline.clock, first.frame);
+        eprintln!("interleaved reflection test / stamp");
         let first_stamp = note(&f.list, first);
         let next_stamp = note(&next_list, second);
         assert!(first_stamp == next_stamp);
@@ -604,7 +618,8 @@ mod tests {
             let jitter = fixture.trace.camera.jitter_pixels(render);
             fixture.trace = take_from(&timeline, view, jitter, &cpu_mismatches).unwrap();
             let slot = fixture.feedback.acquire().unwrap();
-            fixture.dispatch_with_slot(&mut f, &pass, jitter, &slot);
+            eprintln!("interleaved reflection test / record");
+        fixture.dispatch_with_slot(&mut f, &pass, jitter, &slot);
             slot.finish(&f.list, serial)(crate::host::QueueFence {
                 queue: 0,
                 value: serial,
@@ -614,7 +629,9 @@ mod tests {
                 present_on(&list2(&f.list).unwrap(), &timeline.clock, second.frame);
             }
         }
+        eprintln!("interleaved reflection test / submit");
         f.run_lists(&[&next_list, &f.list]);
+        eprintln!("interleaved reflection test / readback");
         assert_eq!(cpu_mismatches.load(Ordering::Relaxed), 0);
         use crate::rrraw::hit::Stamp;
         assert_eq!(

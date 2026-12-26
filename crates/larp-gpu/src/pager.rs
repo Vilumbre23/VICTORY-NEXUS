@@ -1971,9 +1971,7 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
-    #[cfg(test)]
     waiters: [AtomicUsize; N],
-    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1981,9 +1979,7 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
-            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
-            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -2000,7 +1996,6 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
-        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -2008,7 +2003,6 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -2077,7 +2071,6 @@ impl RefusalKind {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -2143,10 +2136,8 @@ fn reset_refusal_spin() {
     }
 }
 
-#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
-#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -2154,7 +2145,6 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
-#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -2197,12 +2187,15 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 }
 
 /// Keep the short burst and yield from RussianSanta12's larpcity/larp#6659.
-/// Sleep only on sustained pressure, after releasing both locks.
+/// On sustained pressure, wait for the relevant free signal or the same
+/// short timeout, after releasing both allocation locks. Previously the
+/// wake-up path existed only in tests; live requests always slept.
 fn backoff_refusal(kind: RefusalKind) {
-    match refusal_backoff(note_refusal(kind, kind.epoch())) {
+    let epoch = kind.epoch();
+    match refusal_backoff(note_refusal(kind, epoch)) {
         RefusalBackoff::Spin => {}
         RefusalBackoff::Yield => std::thread::yield_now(),
-        RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
+        RefusalBackoff::Sleep(delay) => kind.wait_timeout_with_hook(epoch, delay, || {}),
     }
 }
 
@@ -2703,7 +2696,20 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (
     if next(used, budget) == budget {
         return (None, held);
     }
-    (apply_elastic_step(&Locked::take(), next), held)
+    let l = Locked::take();
+    let before = l.budget();
+    let changed = apply_elastic_step(&l, next);
+    drop(l);
+    // Actual budget growth can admit a refused allocation without any free.
+    // Wake after the title lock is released, never on shrink or a no-op.
+    notify_budget_growth(before, changed);
+    (changed, held)
+}
+
+fn notify_budget_growth(before: u64, changed: Option<u64>) {
+    if changed.is_some_and(|next| next > before) {
+        notify_freed(true, FreedSlots::default());
+    }
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
@@ -2862,6 +2868,24 @@ mod tests {
             assert_eq!(apply_elastic_step(t, step), Some(base));
             assert_eq!(t.budget(), base);
         });
+    }
+
+    #[test]
+    fn only_elastic_budget_growth_advances_refusal_signals() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = [
+            BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
+        ];
+        for unchanged in [None, Some(ELASTIC_STEP), Some(ELASTIC_STEP - 1)] {
+            notify_budget_growth(ELASTIC_STEP, unchanged);
+            assert_eq!([
+                BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
+            ], before);
+        }
+        notify_budget_growth(ELASTIC_STEP, Some(2 * ELASTIC_STEP));
+        assert_eq!([
+            BUDGET_FREE.epoch(0), CPU_SLOT_FREE.epoch(0), GPU_SLOT_FREE.epoch(0),
+        ], before.map(|epoch| epoch + 1));
     }
 
     #[test]
