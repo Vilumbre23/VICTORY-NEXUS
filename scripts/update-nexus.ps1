@@ -44,12 +44,12 @@ try {
     $build = $rev.Substring(0,12) + '-' + (Get-Date -Format yyyyMMddHHmmss)
     $env:VODKA_BUILD_ID = $build
     $env:VODKA_SOURCE_COMMIT = $rev
-    $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Force -Path (Join-Path $target 'build-temp')).FullName
+    $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Force -Path (Join-Path $install 'nexus-build-temp')).FullName
     $env:CARGO_BUILD_JOBS = '6'
     $env:CARGO_TARGET_DIR = $target
     $env:CARGO_ENCODED_RUSTFLAGS = $null
     $env:RUSTFLAGS = $null
-    Invoke-CheckedNative cargo @('test','--locked','--lib','-p','larp-gpu','-p','larp-hle','--target',$triple)
+    Invoke-CheckedNative cargo @('test','--locked','--lib','-p','larp-gpu','-p','larp-hle','--target',$triple,'--','--test-threads=1')
     $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
     Invoke-CheckedNative cargo @('build','--locked','--release','-p','larp','--target',$triple)
     $env:RUSTFLAGS = $null
