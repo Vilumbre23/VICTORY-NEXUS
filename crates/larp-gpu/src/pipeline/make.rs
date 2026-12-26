@@ -1887,7 +1887,7 @@ fn predictions() -> Predictions {
         let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
         let cuts = transition_preload_enabled(
             std::env::var_os("LARP_CUT_PSO_PRELOAD").as_deref(),
-            cfg!(windows) && !crate::host::on_wine(),
+            cfg!(windows) && !crate::vendor::runs_under_wine(),
         );
         let siblings = enabled("LARP_WARM_SIBLINGS");
         if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
