@@ -4240,6 +4240,18 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    // Headless Windows runners expose only the software adapter. Unit
+    // tests may opt into it, subject to the normal feature checks. Never
+    // change adapter selection in the game or the shader preparation CLI.
+    #[cfg(test)]
+    if adapters.is_empty() && std::env::var_os("NEXUS_TEST_WARP").is_some() {
+        // SAFETY: retained factory and live adapter, as above.
+        unsafe {
+            let adapter = factory.EnumWarpAdapter::<IDXGIAdapter1>()?;
+            let desc = adapter.GetDesc1()?;
+            adapters.push((adapter, desc));
+        }
+    }
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {

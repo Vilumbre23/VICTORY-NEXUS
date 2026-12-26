@@ -41,11 +41,18 @@ $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).S
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            $env:NEXUS_TEST_WARP = '1'
+            # Keep fixtures on the workspace drive, away from short-name TEMP aliases.
+            $env:TEMP = $env:TMP = (New-Item -Force -ItemType Directory -Path (Join-Path $repo 'target\test-temp')).FullName
+        }
+        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-hle','dstorage::')
+        Invoke-Check $cargo @('test','--locked','--lib','-p','larp-gpu','--','--test-threads=1','--nocapture')
         Invoke-Check $cargo @(
             'test', '--locked', '--lib',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
+            '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 
