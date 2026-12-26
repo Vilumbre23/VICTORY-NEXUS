@@ -126,6 +126,12 @@ impl PendingWrites {
 }
 
 fn unique_slots(slots: &mut Vec<u32>) {
+    // The common initial upload is a single ordered run. Adjacent
+    // duplicates in ordered runs need no bitmap or hash table either.
+    if slots.is_sorted() {
+        slots.dedup();
+        return;
+    }
     let Some(highest) = slots.iter().copied().max() else { return };
     let words = highest as usize / 64 + 1;
     if words <= slots.len().div_ceil(8) {
@@ -140,7 +146,7 @@ fn unique_slots(slots: &mut Vec<u32>) {
     } else {
         // Sparse ranges must not allocate a bitmap proportional to a high
         // index; the usual recovery path already uses a sparse set.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(slots.len().min(4096));
         slots.retain(|&i| seen.insert(i));
     }
 }
@@ -2887,6 +2893,9 @@ mod shader_heap_tests {
         pending.queue(0..2);
         assert_eq!(pending.take_unique(), (0..140).collect::<Vec<_>>());
         assert!(pending.slots.is_empty());
+        let mut ordered = vec![0, 0, 1, 1, u32::MAX, u32::MAX];
+        unique_slots(&mut ordered);
+        assert_eq!(ordered, [0, 1, u32::MAX]);
         let mut sparse = vec![u32::MAX, 1, u32::MAX, 2, 1];
         unique_slots(&mut sparse);
         assert_eq!(sparse, [u32::MAX, 1, 2]);

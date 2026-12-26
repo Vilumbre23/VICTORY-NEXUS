@@ -3608,8 +3608,19 @@ fn claim_pending(
     // scan READY repeatedly for every remaining candidate, under its lock.
     // Index the live queue once only in this expensive fallback. Preserve the
     // first slot for duplicate pointers and the first pending entry on a tie.
-    let mut positions = crate::host::FastMap::default();
     let indexed = pending.len() >= 16 && ready.len() >= 16;
+    if indexed && !smallest
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, &pending[0]))
+    {
+        return ready.remove(pos);
+    }
+    // Reuse only the backing allocation. Positions are valid for one
+    // locked snapshot and must never survive a removal or a worker steal.
+    thread_local! {
+        static SCRATCH: std::cell::Cell<crate::host::FastMap<usize, usize>> =
+            std::cell::Cell::new(crate::host::FastMap::default());
+    }
+    let mut positions = if indexed { SCRATCH.take() } else { crate::host::FastMap::default() };
     if indexed {
         positions.reserve(ready.len());
         for (pos, rec) in ready.iter().enumerate() {
@@ -3633,6 +3644,10 @@ fn claim_pending(
                 break;
             }
         }
+    }
+    if indexed && positions.capacity() <= 4096 {
+        positions.clear();
+        SCRATCH.set(positions);
     }
     ready.remove(best?.0)
 }
