@@ -545,6 +545,39 @@ fn write<const N: usize>(
     offset: u64,
     words: [u32; N],
 ) {
+    // The headless test fixtures build timelines directly, without the host
+    // OPTIONS3 gate. Use ordered copies on the software runner. The same
+    // barriers, stamp contents, shaders and GPU readbacks are still tested.
+    #[cfg(test)]
+    if std::env::var_os("NEXUS_TEST_WARP").is_some() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let bytes = std::mem::size_of_val(&words) as u64;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: target and list belong to the same live fixture device.
+        unsafe { target.GetDevice(&mut device) }.unwrap();
+        let upload = make_buffer(
+            &device.unwrap(),
+            bytes,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        ).unwrap();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key = windows::core::GUID::from_u128(0xaed6297d_42bc_4238_0000_000000000000 | u128::from(id));
+        let owner: windows::core::IUnknown = upload.cast().unwrap();
+        // SAFETY: each copy has a distinct upload allocation retained by
+        // the command list through completion. Callers put target in COPY_DEST.
+        unsafe {
+            assert!(offset + bytes <= target.GetDesc().Width);
+            let mut mapped = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), mapped.cast::<u32>(), N);
+            upload.Unmap(0, None);
+            list.SetPrivateDataInterface(&key, &owner).unwrap();
+            list.CopyBufferRegion(target, offset, &upload, 0, bytes);
+        }
+        return;
+    }
     let address = unsafe { target.GetGPUVirtualAddress() } + offset;
     let writes: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; N] =
         std::array::from_fn(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
