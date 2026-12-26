@@ -44,6 +44,12 @@ try {
     if ($Scope -ne 'Launcher') {
         if ($env:GITHUB_ACTIONS -eq 'true') {
             $env:NEXUS_TEST_WARP = '1'
+            $warpDir = Join-Path $env:RUNNER_TEMP 'nexus-reflections'
+            Invoke-Check 'nuget.exe' @('install','Microsoft.Direct3D.WARP','-Version','1.0.23','-Source','https://api.nuget.org/v3/index.json','-OutputDirectory',$warpDir,'-NonInteractive','-DirectDownload')
+            $warp = Get-ChildItem -LiteralPath $warpDir -Recurse -Filter d3d10warp.dll |
+                Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+            if (!$warp) { throw 'Missing x64 WARP test package' }
+            $env:NEXUS_CI_WARP_DLL = $warp.FullName
             # Keep fixtures on the workspace drive, away from short-name TEMP aliases.
             $env:TEMP = $env:TMP = (New-Item -Force -ItemType Directory -Path (Join-Path (Split-Path -Parent $repo) 'nexus-test-temp')).FullName
         }
